@@ -17,13 +17,29 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from analysis import (
+    EXTENDED_GAP_SECONDS,
+    INACTIVE,
+    MAX_ALIAS_LENGTH,
+    MIN_LOCATION_SAMPLES,
+    MIN_PAIRED_BINS,
+    MIN_REPEAT_VISITS,
+    SHORT_VISIT_SECONDS,
+    analyze_experiment,
+)
+
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 100_000
-INACTIVE = {'not training', 'unknown', 'unavailable', ''}
 CSS = '''
-:root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3;--warn-bg:#fef3c7;--warn-ink:#92400e;--warn-line:#f59e0b} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631;--warn-bg:#2f2209;--warn-ink:#fcd34d;--warn-line:#b45309}}
-*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file]{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}button:disabled{opacity:.45;cursor:not-allowed}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
-.tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:12px;height:12px;border-radius:3px;flex:0 0 auto}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:340px;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}@media(max-width:640px){.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}}
+:root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3;--warn-bg:#fef3c7;--warn-ink:#92400e;--warn-line:#f59e0b;--err-bg:#fee2e2;--err-ink:#991b1b;--err-line:#ef4444} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631;--warn-bg:#2f2209;--warn-ink:#fcd34d;--warn-line:#b45309;--err-bg:#3b1414;--err-ink:#fca5a5;--err-line:#dc2626}}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}h3{font-size:16px;margin:16px 0 8px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file],select{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}select.inline-select{display:inline-block;width:auto;min-width:180px;padding:7px 10px;font-size:13px}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}button:disabled{opacity:.45;cursor:not-allowed}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
+.tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:12px;height:12px;border-radius:3px;flex:0 0 auto}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:340px;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}
+.an-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin:10px 0 14px}.an-toolbar label{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px}.an-scale{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.an-scale-bar{width:110px;height:10px;border-radius:4px;border:1px solid var(--line)}.hm-cell{text-align:right;font-variant-numeric:tabular-nums;border-radius:4px}.hm-missing{color:var(--muted);font-style:italic;background:repeating-linear-gradient(-45deg,transparent,transparent 5px,rgba(128,128,128,.08) 5px,rgba(128,128,128,.08) 10px)}.hm-val{display:block;font-weight:700}.hm-sub{display:block;font-size:11px;opacity:.85}.sensor-hdr{display:inline-flex;align-items:center;gap:6px}.sensor-dot{width:10px;height:10px;border-radius:3px;display:inline-block;flex:0 0 auto}
+.corr-cell{text-align:center;font-variant-numeric:tabular-nums;min-width:120px}.corr-unavail{color:var(--muted);font-size:12px}
+.diag-list{display:grid;gap:10px;margin:12px 0}.diag-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}.diag-item.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.diag-item.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;border:1px solid var(--line);background:var(--panel);color:var(--ink);margin-right:6px}.badge.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.badge.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}
+.alias-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px}.alias-field label{margin:0 0 4px;font-size:13px}.alias-field input[type=text]{max-width:none}
+.visit-group{border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0;background:var(--bg)}.visit-group-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.visit-details{margin-top:8px}.visit-details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--accent)}
+@media(max-width:640px){.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}}
 '''
 
 
@@ -95,6 +111,7 @@ CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS samples(session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, entity TEXT NOT NULL, ts REAL NOT NULL, score REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS sample_lookup ON samples(session_id, entity, ts);
 CREATE TABLE IF NOT EXISTS labels(session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, ts REAL NOT NULL, room TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sensor_aliases(entity TEXT PRIMARY KEY, alias TEXT NOT NULL, updated TEXT NOT NULL);
 '''
 
 
@@ -211,6 +228,229 @@ def downsample_min_max(rows, max_points):
     return chosen, True
 
 
+def load_aliases(conn, entities):
+    """Fetch optional local aliases keyed by canonical sensor entity ID."""
+    if not entities:
+        return {}
+    placeholders = ','.join('?' for _ in entities)
+    rows = conn.execute(f'SELECT entity, alias FROM sensor_aliases WHERE entity IN ({placeholders})', list(entities)).fetchall()
+    return {r['entity']: r['alias'] for r in rows}
+
+
+def compute_session_analysis(conn, sid):
+    """Load raw SQLite rows for session sid and run Phase 0.2B descriptive analysis."""
+    s = conn.execute('SELECT * FROM sessions WHERE id=?', (sid,)).fetchone()
+    if not s:
+        raise HTTPException(404, 'Experiment not found')
+    labels_rows = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts, rowid', (sid,)).fetchall()
+    sensor_rows = conn.execute('SELECT entity FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
+    entities = [r['entity'] for r in sensor_rows]
+    points_by_entity = {e: [] for e in entities}
+    for r in conn.execute('SELECT entity, ts, score FROM samples WHERE session_id=? ORDER BY ts, rowid', (sid,)):
+        if r['entity'] in points_by_entity:
+            points_by_entity[r['entity']].append((r['ts'], r['score']))
+    labels = [(r['ts'], r['room']) for r in labels_rows]
+    aliases = load_aliases(conn, entities)
+
+    # Gather time bounds and sensor sets of other stored sessions to detect overlaps
+    other_rows = conn.execute('SELECT id, name FROM sessions WHERE id!=?', (sid,)).fetchall()
+    other_sessions = []
+    if other_rows:
+        sample_bounds = defaultdict(list)
+        sample_entities = defaultdict(list)
+        for r in conn.execute('SELECT session_id, entity, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM samples WHERE session_id!=? GROUP BY session_id, entity', (sid,)):
+            sample_entities[r['session_id']].append(r['entity'])
+            if r['min_ts'] is not None:
+                sample_bounds[r['session_id']].extend((r['min_ts'], r['max_ts']))
+        label_bounds = {}
+        for r in conn.execute('SELECT session_id, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM labels WHERE session_id!=? GROUP BY session_id', (sid,)):
+            label_bounds[r['session_id']] = (r['min_ts'], r['max_ts'])
+        for r in other_rows:
+            oid = r['id']
+            b = list(sample_bounds.get(oid, []))
+            lb = label_bounds.get(oid)
+            if lb and lb[0] is not None:
+                b.extend((lb[0], lb[1]))
+            other_sessions.append({
+                'id': oid,
+                'name': r['name'],
+                'entities': tuple(sorted(sample_entities.get(oid, []))),
+                'start': min(b) if b else None,
+                'end': max(b) if b else None,
+            })
+
+    return analyze_experiment(
+        session_meta={
+            'id': s['id'],
+            'name': s['name'],
+            'imported': s['imported'],
+            'label_entity': s['label_entity'],
+            'invalid': s['invalid'],
+            'ignored': s['ignored'],
+        },
+        entities=entities,
+        points_by_entity=points_by_entity,
+        labels=labels,
+        aliases=aliases,
+        other_sessions=other_sessions,
+    ), s
+
+
+def fmt_opt(val, digits=3):
+    return f'{val:.{digits}f}' if val is not None else '—'
+
+
+def render_diagnostics_html(diag, sensors_meta):
+    """Render concise HTML diagnostics distinguishing anomalies, warnings, and info."""
+    items = []
+    if diag['invalid_records'] > 0:
+        items.append(('err', 'Data anomaly', f"Rejected {diag['invalid_records']:,} invalid record(s) from selected entities during CSV import. Ignored {diag['ignored_records']:,} unrelated rows."))
+    else:
+        items.append(('ok', 'Import parsing', f"0 invalid records among selected entities ({diag['ignored_records']:,} unrelated Home Assistant rows ignored)."))
+
+    cf = diag['carried_forward_initial_label']
+    if cf:
+        note = 'at or before the first sample' if cf['at_or_before_first_sample'] else 'at export start'
+        items.append(('warn', 'Warning', f"Initial active label '{esc(cf['label'])}' at {esc(fmt_time(cf['ts']))} ({note}) may be carried forward from before this recording."))
+
+    ut = diag['unfinished_trailing_label']
+    if ut:
+        items.append(('warn', 'Warning', f"Trailing active label '{esc(ut['label'])}' starting at {esc(fmt_time(ut['ts']))} has no explicit end transition and is excluded from closed-interval summaries."))
+
+    if diag['label_duplicate_timestamps'] > 0:
+        items.append(('warn', 'Warning', f"{diag['label_duplicate_timestamps']} duplicate label timestamp(s) detected; zero-duration transitions are skipped."))
+
+    for s in sensors_meta:
+        e = s['entity']
+        d = diag['per_sensor'][e]
+        ov = s['overall']
+        name = esc(s['display_name'])
+        span_txt = f"{fmt_time(ov['first_ts'])} → {fmt_time(ov['last_ts'])}" if ov['first_ts'] is not None else 'No readings'
+        delta_txt = f"median Δt {d['median_delta_s']:.2f}s" if d['median_delta_s'] is not None else 'single/no reading'
+        if d['conflicting_duplicates'] > 0:
+            items.append(('err', 'Data anomaly', f"{name} (<code>{esc(e)}</code>): {d['conflicting_duplicates']} timestamp(s) with conflicting values ({d['duplicate_timestamps']} duplicate rows); {ov['count']:,} total records ({span_txt}; {delta_txt})."))
+        elif d['duplicate_timestamps'] > 0:
+            items.append(('warn', 'Warning', f"{name} (<code>{esc(e)}</code>): {d['duplicate_timestamps']} duplicate timestamp(s) with identical values; {ov['count']:,} total records ({span_txt}; {delta_txt})."))
+        else:
+            items.append(('ok', 'Sensor stream', f"{name} (<code>{esc(e)}</code>): {ov['count']:,} records, {span_txt} ({delta_txt})."))
+
+        if d['extended_gap_count'] > 0:
+            max_gap = max(g['duration_s'] for g in d['extended_gaps'])
+            items.append(('warn', 'Warning', f"{name}: {d['extended_gap_count']} extended interval(s) &gt; {EXTENDED_GAP_SECONDS:.0f}s without recorded state changes (longest {max_gap:.1f}s). A lack of state changes is not sufficient evidence of sensor failure."))
+
+    if diag['short_visits']:
+        summary = ', '.join(f"{esc(v['label'])} ({v['duration_s']:.1f}s)" for v in diag['short_visits'][:5])
+        extra = f" (+{len(diag['short_visits']) - 5} more)" if len(diag['short_visits']) > 5 else ''
+        items.append(('warn', 'Warning', f"{len(diag['short_visits'])} very short closed visit(s) (&lt; {SHORT_VISIT_SECONDS:.0f}s): {summary}{extra}."))
+
+    if diag['incomplete_visits']:
+        by_e = {s['entity']: s['display_name'] for s in sensors_meta}
+        summary = ', '.join(
+            f"{esc(v['label'])} (missing {', '.join(esc(by_e.get(m, m)) for m in v['missing_sensors'])})"
+            for v in diag['incomplete_visits'][:4]
+        )
+        extra = f" (+{len(diag['incomplete_visits']) - 4} more)" if len(diag['incomplete_visits']) > 4 else ''
+        items.append(('warn', 'Warning', f"{len(diag['incomplete_visits'])} closed visit(s) missing measurements from one or more sensors: {summary}{extra}."))
+
+    if diag['low_repeat_locations']:
+        single_locs = [esc(l['label']) for l in diag['low_repeat_locations'] if l['is_single_visit']]
+        low_samp = [f"{esc(l['label'])} (&lt;{MIN_LOCATION_SAMPLES} samples)" for l in diag['low_repeat_locations'] if not l['is_single_visit'] and l['low_sample_sensors']]
+        parts = []
+        if single_locs:
+            parts.append(f"single visit only (&lt;{MIN_REPEAT_VISITS} visits): {', '.join(single_locs)}")
+        if low_samp:
+            parts.append(f"low sample count: {', '.join(low_samp)}")
+        items.append(('warn', 'Warning', f"Locations with insufficient repeat observations: {'; '.join(parts)}."))
+
+    if diag['overlapping_sessions']:
+        ov_txt = '; '.join(f'<a href="/sessions/{o["id"]}">{esc(o["name"])}</a> ({o["overlap_seconds"]:.1f}s overlap)' for o in diag['overlapping_sessions'])
+        items.append(('warn', 'Warning', f"Potentially overlapping experiment time range(s) with matching sensor configuration: {ov_txt}. Overlapping exports must not be treated as independent experimental evidence; conversely, non-overlapping exports alone do not establish experimental independence."))
+    else:
+        items.append(('ok', 'Time-range check', 'No overlapping imported experiments detected for this 3-sensor configuration. Non-overlapping exports alone do not establish experimental independence.'))
+
+    html_items = ''.join(
+        f'<div class="diag-item {"warn" if sev == "warn" else ("err" if sev == "err" else "")}"><span class="badge {"warn" if sev == "warn" else ("err" if sev == "err" else "")}">{esc(label)}</span>{msg}</div>'
+        for sev, label, msg in items
+    )
+    return (
+        f'<section class="panel" id="diagnostics-panel"><h2>Experimental data-quality diagnostics</h2>'
+        f'<p class="muted">Transparent checks using documented thresholds (extended state-change gap &gt; {EXTENDED_GAP_SECONDS:.0f}s, short visit &lt; {SHORT_VISIT_SECONDS:.0f}s, repeat visits &ge; {MIN_REPEAT_VISITS}, location samples &ge; {MIN_LOCATION_SAMPLES}). Warnings reflect export/sampling caveats rather than proven sensor failure; no composite quality score is assigned.</p>'
+        f'<div class="diag-list">{html_items}</div></section>'
+    )
+
+
+def render_visits_html(analysis):
+    """Render grouped visit-level comparison with expandable per-visit statistics."""
+    sensors_meta = analysis['sensors']
+    visits_by_loc = defaultdict(list)
+    for v in analysis['visits']:
+        visits_by_loc[v['label']].append(v)
+
+    if not analysis['locations']:
+        return '<section class="panel" id="visits-panel"><h2>Visit-level comparison</h2><p class="muted">No closed manually labeled visits.</p></section>'
+
+    blocks = []
+    for loc in analysis['locations']:
+        label = loc['label']
+        loc_visits = visits_by_loc[label]
+        if loc['is_single_visit']:
+            var_badge = '<span class="badge warn">Single visit only — no within-experiment repeat variability</span>'
+            var_html = ''
+        else:
+            var_badge = f'<span class="badge">{loc["visit_count"]} visits in this export</span>'
+            var_rows = []
+            for s in sensors_meta:
+                v_info = loc['across_visit_variability'][s['entity']]
+                mean_rng = f"{fmt_opt(v_info['mean_min'])} – {fmt_opt(v_info['mean_max'])}" if v_info['mean_min'] is not None else '—'
+                med_rng = f"{fmt_opt(v_info['median_min'])} – {fmt_opt(v_info['median_max'])}" if v_info['median_min'] is not None else '—'
+                var_rows.append(
+                    f'<tr><td>{esc(s["display_name"])}</td>'
+                    f'<td class="num">{v_info["contributing_visits"]} / {loc["visit_count"]}</td>'
+                    f'<td class="num">{mean_rng}</td>'
+                    f'<td class="num">{fmt_opt(v_info["mean_std"])}</td>'
+                    f'<td class="num">{med_rng}</td></tr>'
+                )
+            var_html = (
+                '<div class="scroll"><table><thead><tr><th>Sensor</th><th class="num">Visits w/ data</th>'
+                '<th class="num">Visit mean range</th><th class="num">SD of visit means</th><th class="num">Visit median range</th></tr></thead>'
+                f'<tbody>{"".join(var_rows)}</tbody></table></div>'
+            )
+
+        visit_rows = []
+        for v in loc_visits:
+            per_sensor_cells = []
+            for s in sensors_meta:
+                st = v['sensors'][s['entity']]
+                if st['count'] == 0:
+                    per_sensor_cells.append('<td class="num muted">0 (no data)</td>')
+                else:
+                    per_sensor_cells.append(
+                        f'<td class="num">{st["count"]:,} · μ={fmt_opt(st["mean"])} · med={fmt_opt(st["median"])}'
+                        f'<br><small>σ={fmt_opt(st["std"])} · [{fmt_opt(st["min"])}, {fmt_opt(st["max"])}] · IQR={fmt_opt(st["iqr"])}</small></td>'
+                    )
+            miss_note = ' <span class="badge warn">Incomplete</span>' if v['missing_sensors'] else ''
+            visit_rows.append(
+                f'<tr><td>#{v["visit_index"]}{miss_note}</td><td>{esc(fmt_time(v["start"]))}</td>'
+                f'<td class="num">{v["duration_s"]:.1f}s</td>{"".join(per_sensor_cells)}</tr>'
+            )
+        sensor_ths = ''.join(f'<th class="num">{esc(s["display_name"])}</th>' for s in sensors_meta)
+        blocks.append(
+            f'<div class="visit-group"><div class="visit-group-hdr"><strong>{esc(label)}</strong>'
+            f'<div>{var_badge} <span class="muted">Total duration: {loc["total_duration_s"]:.1f}s</span></div></div>'
+            f'{var_html}'
+            f'<details class="visit-details"><summary>Inspect {len(loc_visits)} individual visit(s)</summary>'
+            f'<div class="scroll"><table><thead><tr><th>Visit</th><th>Start</th><th class="num">Duration</th>{sensor_ths}</tr></thead>'
+            f'<tbody>{"".join(visit_rows)}</tbody></table></div></details></div>'
+        )
+
+    return (
+        '<section class="panel" id="visits-panel"><h2>Visit-level comparison</h2>'
+        '<p class="muted">Closed intervals [start, end) grouped by manually supplied location label. '
+        'Repeated visits within one experiment are consecutive annotations from a single export, not independently validated repeatability across independent sessions.</p>'
+        f'{"".join(blocks)}</section>'
+    )
+
+
 @app.get('/sessions/{sid}/timeline')
 def session_timeline(sid: int, start: float | None = None, end: float | None = None, max_points: int = 4000):
     if start is not None and not math.isfinite(start):
@@ -226,6 +466,7 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
             raise HTTPException(404, 'Experiment not found')
         labels = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts, rowid', (sid,)).fetchall()
         sensors = conn.execute('SELECT entity, COUNT(*) AS n, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
+        aliases = load_aliases(conn, [r['entity'] for r in sensors])
         bounds = [r['ts'] for r in labels] + [r['min_ts'] for r in sensors if r['min_ts'] is not None] + [r['max_ts'] for r in sensors if r['max_ts'] is not None]
         domain_start = min(bounds) if bounds else None
         domain_end = max(bounds) if bounds else None
@@ -241,9 +482,12 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
                 params.append(end)
             rows = conn.execute(f'SELECT ts, score FROM samples WHERE {" AND ".join(clauses)} ORDER BY ts, rowid', params).fetchall()
             points, is_ds = downsample_min_max(rows, max_points)
+            alias = aliases.get(sensor['entity'])
             series.append({
                 'node': idx,
                 'entity': sensor['entity'],
+                'alias': alias,
+                'display_name': alias or f'Node {idx}',
                 'total_samples': sensor['n'],
                 'window_samples': len(rows),
                 'displayed_samples': len(points),
@@ -282,32 +526,102 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
     }
 
 
+@app.get('/sessions/{sid}/analysis')
+def session_analysis(sid: int):
+    with closing(db()) as conn:
+        analysis, _ = compute_session_analysis(conn, sid)
+    return analysis
+
+
+@app.post('/sessions/{sid}/aliases')
+async def update_aliases(sid: int, request: Request):
+    form = await request.form()
+    csrf(str(form.get('token', '')))
+    with closing(db()) as conn, conn:
+        s = conn.execute('SELECT id FROM sessions WHERE id=?', (sid,)).fetchone()
+        if not s:
+            raise HTTPException(404, 'Experiment not found')
+        allowed = {r['entity'] for r in conn.execute('SELECT DISTINCT entity FROM samples WHERE session_id=?', (sid,)).fetchall()}
+        updates = []
+        for idx in range(1, len(allowed) + 1):
+            entity = str(form.get(f'entity_{idx}', '')).strip()
+            if not entity:
+                continue
+            if entity not in allowed:
+                raise HTTPException(400, 'Invalid sensor entity for this experiment.')
+            alias = str(form.get(f'alias_{idx}', '')).strip()
+            if any(ord(c) < 32 or ord(c) == 127 for c in alias):
+                raise HTTPException(400, 'Sensor alias contains invalid control characters.')
+            if len(alias) > MAX_ALIAS_LENGTH:
+                raise HTTPException(400, f'Sensor alias must be at most {MAX_ALIAS_LENGTH} characters.')
+            updates.append((entity, alias))
+        now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        for entity, alias in updates:
+            if alias:
+                conn.execute(
+                    'INSERT INTO sensor_aliases(entity, alias, updated) VALUES(?,?,?) '
+                    'ON CONFLICT(entity) DO UPDATE SET alias=excluded.alias, updated=excluded.updated',
+                    (entity, alias, now_str),
+                )
+            else:
+                conn.execute('DELETE FROM sensor_aliases WHERE entity=?', (entity,))
+    return RedirectResponse(f'/sessions/{sid}', status_code=303)
+
+
 @app.get('/sessions/{sid}', response_class=HTMLResponse)
 def session(sid: int):
     with closing(db()) as conn:
-        s = conn.execute('SELECT * FROM sessions WHERE id=?', (sid,)).fetchone()
-        if not s:
-            raise HTTPException(404, 'Experiment not found')
-        labels = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts,rowid', (sid,)).fetchall()
-        sensors = conn.execute('SELECT entity, COUNT(*) n, MIN(ts) start, MAX(ts) end FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
-        intervals = closed_intervals(labels)
-        rooms = defaultdict(lambda: [0, 0.0, [0]*len(sensors)])
-        visits = []
-        for start,end,room in intervals:
-            row = rooms[room]
-            row[0] += 1; row[1] += end-start
-            counts=[]
-            for i, sensor in enumerate(sensors):
-                n = conn.execute('SELECT COUNT(*) FROM samples WHERE session_id=? AND entity=? AND ts>=? AND ts<?',(sid,sensor['entity'],start,end)).fetchone()[0]
-                counts.append(n); row[2][i] += n
-            visits.append(f'<tr><td>{esc(room)}</td><td>{esc(fmt_time(start))}</td><td class="num">{end-start:.1f}s</td>'+''.join(f'<td class="num">{n:,}</td>' for n in counts)+'</tr>')
-        nodes = ''.join(f'<tr><td>Node {i+1}<br><code>{esc(r["entity"])}</code></td><td class="num">{r["n"]:,}</td><td>{esc(fmt_time(r["start"]))}</td><td>{esc(fmt_time(r["end"]))}</td></tr>' for i,r in enumerate(sensors))
-    room_rows = ''.join(f'<tr><td>{esc(room)}</td><td class="num">{r[0]}</td><td class="num">{r[1]:.1f}s</td>'+''.join(f'<td class="num">{n:,}</td>' for n in r[2])+'</tr>' for room,r in sorted(rooms.items()))
-    headings = ''.join(f'<th>Node {i+1}</th>' for i in range(len(sensors)))
-    open_label = bool(labels and labels[-1]['room'].casefold() not in INACTIVE)
+        analysis, s = compute_session_analysis(conn, sid)
+    sensors_meta = analysis['sensors']
+    locations = analysis['locations']
+    visits = analysis['visits']
+    diag = analysis['diagnostics']
+
+    nodes = ''.join(
+        f'<tr><td><strong>{esc(r["display_name"])}</strong> <small class="muted">(Node {r["node"]})</small><br><code>{esc(r["entity"])}</code></td>'
+        f'<td class="num">{r["overall"]["count"]:,}</td>'
+        f'<td>{esc(fmt_time(r["overall"]["first_ts"])) if r["overall"]["first_ts"] is not None else "—"}</td>'
+        f'<td>{esc(fmt_time(r["overall"]["last_ts"])) if r["overall"]["last_ts"] is not None else "—"}</td>'
+        f'<td class="num">{fmt_opt(r["overall"]["mean"])}</td>'
+        f'<td class="num">{fmt_opt(r["overall"]["median"])}</td>'
+        f'<td class="num">{fmt_opt(r["overall"]["std"])}</td></tr>'
+        for r in sensors_meta
+    )
+    alias_fields = ''.join(
+        f'<div class="alias-field"><label for="alias_{r["node"]}">Node {r["node"]} (<code>{esc(r["entity"])}</code>)</label>'
+        f'<input type="hidden" name="entity_{r["node"]}" value="{esc(r["entity"])}">'
+        f'<input id="alias_{r["node"]}" name="alias_{r["node"]}" type="text" maxlength="{MAX_ALIAS_LENGTH}" value="{esc(r["alias"] or "")}" placeholder="Node {r["node"]}"></div>'
+        for r in sensors_meta
+    )
+    room_rows = ''.join(
+        f'<tr><td>{esc(loc["label"])}</td><td class="num">{loc["visit_count"]}</td><td class="num">{loc["total_duration_s"]:.1f}s</td>'
+        + ''.join(f'<td class="num">{loc["sensors"][sr["entity"]]["count"]:,}</td>' for sr in sensors_meta)
+        + '</tr>'
+        for loc in locations
+    )
+    headings = ''.join(f'<th class="num">{esc(r["display_name"])}</th>' for r in sensors_meta)
+    open_label = diag['unfinished_trailing_label'] is not None
     warning = '<p class="note">The final active label has no explicit end and is excluded from duration summaries.</p>' if open_label else ''
+
     timeline_section = f'''<section class="panel" id="timeline-panel" data-session-id="{sid}"><h2>Signal timeline</h2><p class="muted">Processed Home Assistant movement scores (0–1, not raw CSI). Scroll or pinch to zoom, drag to pan, and hover or tap to inspect recorded state-change timestamps. Labels reflect manual experimental annotations rather than independently verified ground truth.</p><div class="tl-controls"><div class="tl-btn-group"><button type="button" class="tl-btn" id="tl-zoom-in" title="Zoom in (+)">Zoom in +</button><button type="button" class="tl-btn" id="tl-zoom-out" title="Zoom out (-)">Zoom out −</button><button type="button" class="tl-btn" id="tl-pan-left" title="Pan left (Left Arrow)">← Pan</button><button type="button" class="tl-btn" id="tl-pan-right" title="Pan right (Right Arrow)">Pan →</button><button type="button" class="tl-btn" id="tl-reset" title="Reset zoom (0)">Reset zoom</button></div><span class="tl-range" id="timeline-range"></span></div><div class="tl-legend" id="timeline-legend"></div><p class="note timeline-status" id="timeline-status">Loading timeline data…</p><div class="tl-wrap" id="timeline-wrap"><canvas id="timeline-canvas" tabindex="0" aria-label="Interactive movement score timeline"></canvas><div class="tl-tooltip" id="timeline-tooltip" hidden></div></div><p class="muted"><small>Gaps show intervals with no recorded state changes (steady state or unrecorded interval), not proven sensor failure. Missing measurements are not interpolated.</small></p></section>'''
-    return page(s['name'], f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p><div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in sensors):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(rooms)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(intervals)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(e-a for a,e,_ in intervals):.1f}s</strong></div></div><p class="note">This release measures data availability, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}{timeline_section}<section class="panel"><h2>Sensor coverage</h2><p class="muted">Invalid selected records: {s['invalid']:,} · Ignored unrelated records: {s['ignored']:,}</p><div class="scroll"><table><thead><tr><th>Sensor</th><th>Records</th><th>First reading</th><th>Last reading</th></tr></thead><tbody>{nodes}</tbody></table></div></section><section class="panel"><h2>Location coverage</h2><p class="muted">Only closed manual label intervals are included. Node columns show recorded measurements within those intervals.</p><div class="scroll"><table><thead><tr><th>Location</th><th>Visits</th><th>Duration</th>{headings}</tr></thead><tbody>{room_rows or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Individual visits</h2><div class="scroll"><table><thead><tr><th>Location</th><th>Start</th><th>Duration</th>{headings}</tr></thead><tbody>{''.join(visits) or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database. This is not guaranteed secure erasure from the filesystem or backups.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>''', scripts='<script src="/static/timeline.js" defer></script>')
+
+    profiles_section = '<section class="panel" id="profiles-panel"><h2>Location signal profiles</h2><p class="muted">Descriptive distributions over recorded state-change events (not uniformly sampled or time-weighted statistics of a continuous signal). Higher movement scores do not establish physical proximity.</p><div id="profiles-root"><p class="muted">Loading location profiles…</p></div></section>'
+    distribution_section = '<section class="panel" id="distribution-panel"><h2>Sensor distribution comparison</h2><p class="muted">Compare per-sensor score spread within the full experiment or a selected closed manual label interval. Values summarize recorded state-change events rather than time-weighted continuous signals. Boxes show 25th–75th percentiles with median; whiskers extend to observed minimum and maximum (no outlier clipping). Percentiles use Hyndman-Fan Type 7 linear interpolation; standard deviation uses sample n−1 (maximum 1/√2 ≈ 0.707 for [0, 1] values).</p><div id="distribution-root"><p class="muted">Loading sensor distributions…</p></div></section>'
+    correlation_section = f'<section class="panel" id="correlation-panel"><h2>Exploratory sensor correlation</h2><p class="muted">Pairwise Pearson correlation over non-overlapping 1-second bins (bin arithmetic mean) containing actual recorded measurements from both sensors. No zero-filling, carry-forward, or interpolation. Requires at least {MIN_PAIRED_BINS} paired bins and non-constant values. Correlation is descriptive only and does not establish causation, proximity, or localization accuracy.</p><div id="correlation-root"><p class="muted">Loading correlation matrix…</p></div></section>'
+    diagnostics_section = render_diagnostics_html(diag, sensors_meta)
+    visits_section = render_visits_html(analysis)
+
+    return page(
+        s['name'],
+        f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p>'''
+        f'''<div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['overall']['count'] for r in sensors_meta):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(locations)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(visits)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(loc['total_duration_s'] for loc in locations):.1f}s</strong></div></div>'''
+        f'''<p class="note">This release evaluates data availability and descriptive signal characteristics, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}{timeline_section}{profiles_section}{distribution_section}{correlation_section}{diagnostics_section}'''
+        f'''<section class="panel" id="sensors-panel"><h2>Sensor coverage &amp; aliases</h2><p class="muted">Invalid selected records: {s['invalid']:,} · Ignored unrelated records: {s['ignored']:,}. Percentiles and standard deviation are computed from original SQLite measurements (event-weighted across recorded state changes, not time-weighted continuous signals).</p><div class="scroll"><table><thead><tr><th>Sensor</th><th class="num">Records</th><th>First reading</th><th>Last reading</th><th class="num">Mean</th><th class="num">Median</th><th class="num">SD</th></tr></thead><tbody>{nodes}</tbody></table></div><h3>Optional local sensor aliases</h3><p class="muted"><small>Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to Node 1–3.</small></p><form action="/sessions/{sid}/aliases" method="post"><input type="hidden" name="token" value="{CSRF}"><div class="alias-grid">{alias_fields}</div><button type="submit">Save aliases</button></form></section>'''
+        f'''<section class="panel"><h2>Location coverage</h2><p class="muted">Only closed manual label intervals are included. Columns show recorded measurements within those intervals.</p><div class="scroll"><table><thead><tr><th>Location</th><th class="num">Visits</th><th class="num">Duration</th>{headings}</tr></thead><tbody>{room_rows or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section>'''
+        f'''{visits_section}'''
+        f'''<section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database. This is not guaranteed secure erasure from the filesystem or backups.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>''',
+        scripts='<script src="/static/timeline.js" defer></script><script src="/static/analysis.js" defer></script>',
+    )
 
 
 @app.post('/sessions/{sid}/delete')

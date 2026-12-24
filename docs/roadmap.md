@@ -15,9 +15,11 @@
 - Honest handling of Home Assistant state-change gaps, unfinished label intervals, and disclosed visualization-only min/max downsampling for large recordings.
 - Project development principles (`AGENTS.md`) and roadmap (`docs/roadmap.md`).
 
-### Phase 0.2B — Comparative Analysis & Label Quality Checks
-- Comparative views across sensors and manually labeled locations within an experiment (e.g., per-location score distributions and cross-sensor summaries).
-- Documented label quality diagnostics, including checks for carried-forward initial states, short/ambiguous transitions, and independent-session boundary checks.
+### Phase 0.2B — Descriptive Signal Analysis
+- Independently testable descriptive statistics module (`analysis.py`) computing counts, min/max, mean, median, sample standard deviation ($n-1$, bounded $[0, 1/\sqrt{2}]$ for $[0, 1]$ scores), Hyndman-Fan Type 7 percentiles (`p10`, `p25`, `p75`, `p90`), IQR, and timestamp spans from original SQLite records. All metrics describe the unweighted distribution of recorded state-change events rather than time-weighted statistics of a continuous physical signal.
+- Location signal profiles heatmap, interactive sensor box-plot distribution comparison (`min`, `p25`, `median`, `p75`, `max`), and exploratory 1-second bin pairwise correlation matrix (sliced and binned per visit for location scopes so separate visits never share paired bins) with explicit missing/insufficient-pair handling.
+- Grouped visit-level comparison (identifying single-visit locations and within-session visit variability) and transparent data-quality diagnostics (gaps, duplicate/conflicting timestamps, carried-forward initial labels, unfinished labels, short/incomplete visits, overlapping exports).
+- Optional local sensor aliases stored globally by canonical `entity_id` in an additive backward-compatible SQLite table (`sensor_aliases`). Aliases apply across experiments sharing those entity IDs and are retained independently when individual experiments are deleted (clear an alias field and save to remove it).
 
 ### Phase 0.2C — Experimental Repeatability Reports
 - Cross-experiment repeatability summaries across genuinely independent offline recordings.

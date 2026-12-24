@@ -243,19 +243,24 @@
     }
   }
 
+  function sensorLabel(s) {
+    return s.display_name || ('Node ' + s.node);
+  }
+
   function renderLegend() {
     if (!legendEl || !state.overview) return;
     legendEl.textContent = '';
     var palette = getPalette();
 
     state.overview.series.forEach(function (s, idx) {
+      var name = sensorLabel(s);
       var label = document.createElement('label');
       label.className = 'tl-toggle' + (state.visible[idx] ? ' active' : '');
 
       var cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = state.visible[idx];
-      cb.setAttribute('aria-label', 'Toggle Node ' + s.node + ' (' + s.entity + ')');
+      cb.setAttribute('aria-label', 'Toggle ' + name + ' (' + s.entity + ')');
       cb.addEventListener('change', function () {
         state.visible[idx] = cb.checked;
         label.className = 'tl-toggle' + (cb.checked ? ' active' : '');
@@ -270,7 +275,7 @@
       textWrap.className = 'tl-toggle-text';
 
       var title = document.createElement('strong');
-      title.textContent = 'Node ' + s.node + ' (' + s.total_samples.toLocaleString() + ')';
+      title.textContent = name + ' (' + s.total_samples.toLocaleString() + ')';
 
       var entityCode = document.createElement('code');
       entityCode.textContent = s.entity;
@@ -351,12 +356,13 @@
 
       var nearestIdx = binarySearchNearest(s.points, hoverTs);
       var msg = document.createElement('span');
+      var name = sensorLabel(s);
       if (nearestIdx >= 0 && Math.abs(s.points[nearestIdx][0] - hoverTs) <= tolSec) {
         var pt = s.points[nearestIdx];
-        msg.textContent = 'Node ' + s.node + ': ' + pt[1].toFixed(3) + ' @ ' + formatUtc(pt[0], false, true);
+        msg.textContent = name + ': ' + pt[1].toFixed(3) + ' @ ' + formatUtc(pt[0], false, true);
         snapped.push({ idx: idx, pt: pt });
       } else {
-        msg.textContent = 'Node ' + s.node + ': No measurement near cursor';
+        msg.textContent = name + ': No measurement near cursor';
       }
       row.appendChild(msg);
       tooltip.appendChild(row);
