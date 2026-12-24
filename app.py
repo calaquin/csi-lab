@@ -15,13 +15,15 @@ from statistics import median
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 100_000
 INACTIVE = {'not training', 'unknown', 'unavailable', ''}
 CSS = '''
-:root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631}}
-*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file]{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
+:root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3;--warn-bg:#fef3c7;--warn-ink:#92400e;--warn-line:#f59e0b} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631;--warn-bg:#2f2209;--warn-ink:#fcd34d;--warn-line:#b45309}}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file]{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}button:disabled{opacity:.45;cursor:not-allowed}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
+.tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:12px;height:12px;border-radius:3px;flex:0 0 auto}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:340px;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}@media(max-width:640px){.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}}
 '''
 
 
@@ -29,8 +31,8 @@ def esc(x):
     return html.escape(str(x), quote=True)
 
 
-def page(title, body, status=200):
-    return HTMLResponse(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><a href="/">CSI Lab</a><span class="tag">v0.1.0 · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main></body></html>''', status_code=status)
+def page(title, body, status=200, scripts=''):
+    return HTMLResponse(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><a href="/">CSI Lab</a><span class="tag">v0.1.0 · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main>{scripts}</body></html>''', status_code=status)
 
 
 def timestamp(value):
@@ -107,6 +109,7 @@ def db():
 
 
 app = FastAPI(title='CSI Lab', docs_url=None, redoc_url=None, openapi_url=None)
+app.mount('/static', StaticFiles(directory=Path(__file__).resolve().parent / 'static'), name='static')
 CSRF = secrets.token_urlsafe(32)
 
 
@@ -121,7 +124,7 @@ async def headers(request: Request, call_next):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'no-referrer'
-    response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     return response
 
 
@@ -170,6 +173,115 @@ async def import_session(name: str = Form(...), consent: str = Form(''), token: 
     return RedirectResponse(f'/sessions/{sid}', status_code=303)
 
 
+def closed_intervals(labels):
+    """Build closed active label intervals from ordered label rows."""
+    return [(a['ts'], b['ts'], a['room']) for a, b in zip(labels, labels[1:])
+            if a['room'].casefold() not in INACTIVE and b['ts'] > a['ts']]
+
+
+def downsample_min_max(rows, max_points):
+    """Return visualization-only min/max envelope points using actual stored rows."""
+    n = len(rows)
+    if n <= max_points:
+        return [[r['ts'], r['score']] for r in rows], False
+    num_buckets = max(1, max_points // 4)
+    t0, t1 = rows[0]['ts'], rows[-1]['ts']
+    span = t1 - t0
+    buckets = {}
+    for idx, r in enumerate(rows):
+        b = min(num_buckets - 1, int(((r['ts'] - t0) / span) * num_buckets)) if span > 0 else min(num_buckets - 1, (idx * num_buckets) // n)
+        score = r['score']
+        entry = buckets.get(b)
+        if entry is None:
+            buckets[b] = [idx, idx, idx, idx, score, score]
+        else:
+            entry[3] = idx
+            if score < entry[4]:
+                entry[1] = idx
+                entry[4] = score
+            if score > entry[5]:
+                entry[2] = idx
+                entry[5] = score
+    chosen = []
+    for b in sorted(buckets):
+        first_i, min_i, max_i, last_i, _, _ = buckets[b]
+        for idx in sorted({first_i, min_i, max_i, last_i}):
+            r = rows[idx]
+            chosen.append([r['ts'], r['score']])
+    return chosen, True
+
+
+@app.get('/sessions/{sid}/timeline')
+def session_timeline(sid: int, start: float | None = None, end: float | None = None, max_points: int = 4000):
+    if start is not None and not math.isfinite(start):
+        raise HTTPException(400, 'Invalid start timestamp.')
+    if end is not None and not math.isfinite(end):
+        raise HTTPException(400, 'Invalid end timestamp.')
+    if start is not None and end is not None and start > end:
+        raise HTTPException(400, 'start must not exceed end.')
+    max_points = max(100, min(20000, max_points))
+    with closing(db()) as conn:
+        s = conn.execute('SELECT id, name, label_entity FROM sessions WHERE id=?', (sid,)).fetchone()
+        if not s:
+            raise HTTPException(404, 'Experiment not found')
+        labels = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts, rowid', (sid,)).fetchall()
+        sensors = conn.execute('SELECT entity, COUNT(*) AS n, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
+        bounds = [r['ts'] for r in labels] + [r['min_ts'] for r in sensors if r['min_ts'] is not None] + [r['max_ts'] for r in sensors if r['max_ts'] is not None]
+        domain_start = min(bounds) if bounds else None
+        domain_end = max(bounds) if bounds else None
+        series = []
+        for idx, sensor in enumerate(sensors, 1):
+            clauses = ['session_id=?', 'entity=?']
+            params = [sid, sensor['entity']]
+            if start is not None:
+                clauses.append('ts>=?')
+                params.append(start)
+            if end is not None:
+                clauses.append('ts<=?')
+                params.append(end)
+            rows = conn.execute(f'SELECT ts, score FROM samples WHERE {" AND ".join(clauses)} ORDER BY ts, rowid', params).fetchall()
+            points, is_ds = downsample_min_max(rows, max_points)
+            series.append({
+                'node': idx,
+                'entity': sensor['entity'],
+                'total_samples': sensor['n'],
+                'window_samples': len(rows),
+                'displayed_samples': len(points),
+                'downsampled': is_ds,
+                'points': points,
+            })
+    label_events = [{'ts': r['ts'], 'label': r['room'], 'active': r['room'].casefold() not in INACTIVE} for r in labels]
+    segments = [
+        {'start': a['ts'], 'end': b['ts'], 'label': a['room'], 'active': a['room'].casefold() not in INACTIVE, 'closed': True}
+        for a, b in zip(labels, labels[1:]) if b['ts'] > a['ts']
+    ]
+    if labels:
+        last = labels[-1]
+        segments.append({'start': last['ts'], 'end': None, 'label': last['room'], 'active': last['room'].casefold() not in INACTIVE, 'closed': False})
+    intervals = [{'start': a, 'end': b, 'label': room} for a, b, room in closed_intervals(labels)]
+    open_label = {'start': labels[-1]['ts'], 'end': None, 'label': labels[-1]['room']} if (labels and labels[-1]['room'].casefold() not in INACTIVE) else None
+    downsampled = any(item['downsampled'] for item in series)
+    return {
+        'session_id': s['id'],
+        'name': s['name'],
+        'label_entity': s['label_entity'],
+        'domain_start': domain_start,
+        'domain_end': domain_end,
+        'window_start': start if start is not None else domain_start,
+        'window_end': end if end is not None else domain_end,
+        'downsampled': downsampled,
+        'downsampling_method': 'min_max_envelope' if downsampled else None,
+        'total_samples': sum(item['total_samples'] for item in series),
+        'displayed_samples': sum(item['displayed_samples'] for item in series),
+        'max_points_per_sensor': max_points,
+        'series': series,
+        'closed_intervals': intervals,
+        'open_label': open_label,
+        'segments': segments,
+        'label_events': label_events,
+    }
+
+
 @app.get('/sessions/{sid}', response_class=HTMLResponse)
 def session(sid: int):
     with closing(db()) as conn:
@@ -178,7 +290,7 @@ def session(sid: int):
             raise HTTPException(404, 'Experiment not found')
         labels = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts,rowid', (sid,)).fetchall()
         sensors = conn.execute('SELECT entity, COUNT(*) n, MIN(ts) start, MAX(ts) end FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
-        intervals = [(a['ts'],b['ts'],a['room']) for a,b in zip(labels,labels[1:]) if a['room'].casefold() not in INACTIVE and b['ts'] > a['ts']]
+        intervals = closed_intervals(labels)
         rooms = defaultdict(lambda: [0, 0.0, [0]*len(sensors)])
         visits = []
         for start,end,room in intervals:
@@ -194,7 +306,8 @@ def session(sid: int):
     headings = ''.join(f'<th>Node {i+1}</th>' for i in range(len(sensors)))
     open_label = bool(labels and labels[-1]['room'].casefold() not in INACTIVE)
     warning = '<p class="note">The final active label has no explicit end and is excluded from duration summaries.</p>' if open_label else ''
-    return page(s['name'], f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p><div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in sensors):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(rooms)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(intervals)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(e-a for a,e,_ in intervals):.1f}s</strong></div></div><p class="note">This release measures data availability, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}<section class="panel"><h2>Sensor coverage</h2><p class="muted">Invalid selected records: {s['invalid']:,} · Ignored unrelated records: {s['ignored']:,}</p><div class="scroll"><table><thead><tr><th>Sensor</th><th>Records</th><th>First reading</th><th>Last reading</th></tr></thead><tbody>{nodes}</tbody></table></div></section><section class="panel"><h2>Location coverage</h2><p class="muted">Only closed manual label intervals are included. Node columns show recorded measurements within those intervals.</p><div class="scroll"><table><thead><tr><th>Location</th><th>Visits</th><th>Duration</th>{headings}</tr></thead><tbody>{room_rows or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Individual visits</h2><div class="scroll"><table><thead><tr><th>Location</th><th>Start</th><th>Duration</th>{headings}</tr></thead><tbody>{''.join(visits) or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database. This is not guaranteed secure erasure from the filesystem or backups.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>''')
+    timeline_section = f'''<section class="panel" id="timeline-panel" data-session-id="{sid}"><h2>Signal timeline</h2><p class="muted">Processed Home Assistant movement scores (0–1, not raw CSI). Scroll or pinch to zoom, drag to pan, and hover or tap to inspect recorded state-change timestamps. Labels reflect manual experimental annotations rather than independently verified ground truth.</p><div class="tl-controls"><div class="tl-btn-group"><button type="button" class="tl-btn" id="tl-zoom-in" title="Zoom in (+)">Zoom in +</button><button type="button" class="tl-btn" id="tl-zoom-out" title="Zoom out (-)">Zoom out −</button><button type="button" class="tl-btn" id="tl-pan-left" title="Pan left (Left Arrow)">← Pan</button><button type="button" class="tl-btn" id="tl-pan-right" title="Pan right (Right Arrow)">Pan →</button><button type="button" class="tl-btn" id="tl-reset" title="Reset zoom (0)">Reset zoom</button></div><span class="tl-range" id="timeline-range"></span></div><div class="tl-legend" id="timeline-legend"></div><p class="note timeline-status" id="timeline-status">Loading timeline data…</p><div class="tl-wrap" id="timeline-wrap"><canvas id="timeline-canvas" tabindex="0" aria-label="Interactive movement score timeline"></canvas><div class="tl-tooltip" id="timeline-tooltip" hidden></div></div><p class="muted"><small>Gaps show intervals with no recorded state changes (steady state or unrecorded interval), not proven sensor failure. Missing measurements are not interpolated.</small></p></section>'''
+    return page(s['name'], f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p><div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in sensors):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(rooms)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(intervals)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(e-a for a,e,_ in intervals):.1f}s</strong></div></div><p class="note">This release measures data availability, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}{timeline_section}<section class="panel"><h2>Sensor coverage</h2><p class="muted">Invalid selected records: {s['invalid']:,} · Ignored unrelated records: {s['ignored']:,}</p><div class="scroll"><table><thead><tr><th>Sensor</th><th>Records</th><th>First reading</th><th>Last reading</th></tr></thead><tbody>{nodes}</tbody></table></div></section><section class="panel"><h2>Location coverage</h2><p class="muted">Only closed manual label intervals are included. Node columns show recorded measurements within those intervals.</p><div class="scroll"><table><thead><tr><th>Location</th><th>Visits</th><th>Duration</th>{headings}</tr></thead><tbody>{room_rows or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Individual visits</h2><div class="scroll"><table><thead><tr><th>Location</th><th>Start</th><th>Duration</th>{headings}</tr></thead><tbody>{''.join(visits) or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section><section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database. This is not guaranteed secure erasure from the filesystem or backups.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>''', scripts='<script src="/static/timeline.js" defer></script>')
 
 
 @app.post('/sessions/{sid}/delete')
