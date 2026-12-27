@@ -10,7 +10,7 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 
 ## Features and statistical conventions
 
-- **Navigation**: `Experiments` (`/`), `Compare` (`/compare`), `Connections` (`/connections`), and `About` (`/about`).
+- **Navigation**: `Experiments` (`/`), `Compare` (`/compare`), `Connections` (`/connections`), `Record` (`/record`), and `About` (`/about`).
 - **Experiment workspace** (`/sessions/{id}`): Six accessible tabs (`Overview`, `Timeline`, `Analysis`, `Visits`, `Diagnostics`, `Settings`) supporting `?tab=` direct links, keyboard navigation, and dynamic sensor counts (`1`–`16`).
 - **Deterministic sensor color & pattern convention** (`static/palette.js`): Sensors are ordered deterministically by canonical `entity_id` (`Node 1`–`Node N` fallback). A 16-color light/dark-theme palette preserves the original three sensor colors (`#0072B2`, `#D55E00`, `#7A3E9D` light; `#56B4E9`, `#E69F00`, `#D494FF` dark) for indices 1–3 and pairs colors with four line-dash patterns (`solid` for 1–4, `dashed` for 5–8, `dotted` for 9–12, `dash-dot` for 13–16) alongside readable names and entity IDs so charts never rely on color alone.
 - **Interactive signal timeline**: Native browser `<canvas>` view of all `1`–`16` movement-score streams (`0`–`1`) against UTC timestamps with individual trace toggles, `Show all` / `Hide all` controls, zoom/pan/reset, tooltips, gap breaks without interpolation, and disclosed visualization-only min/max envelope downsampling (up to `4,000` points/sensor capped at an aggregate `16,000`-point response budget).
@@ -19,9 +19,9 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 - **Cross-experiment comparison** (`/compare`): Compares 2–5 imported experiments offline, matching sensors strictly by canonical `entity_id` (requiring identical canonical sensor sets; partial sensor-set overlap is out of scope), keeping recording-level summaries separate without pooling raw events, and reporting repeatability diagnostics (single- vs. multi-recording locations, configuration differences, overlapping time ranges, duration/visit variation, missing sensor observations, and short/unfinished visits) without certifying independence or assigning composite scores.
 - **Optional sensor aliases**: Local aliases are stored globally by canonical `entity_id` in SQLite (`sensor_aliases`) and persist independently across experiments with different sensor counts or when individual experiments are deleted; clear an alias and save to revert to `Node 1`–`Node N`.
 
-## Home Assistant integration (Phases 0.3A & 0.3B)
+## Home Assistant integration (Phases 0.3A–0.3C)
 
-On `feature/v0.3-home-assistant`, CSI Lab provides an operator-managed Home Assistant WebSocket connection foundation (`home_assistant.py` and `/connections`) and explicit, read-only sensor discovery and experimental configuration selection. **These phases do not collect experimental recordings**: CSI Lab does not subscribe to events, poll states, modify Home Assistant state, or record time-series measurements.
+On `feature/v0.3-home-assistant`, CSI Lab provides an operator-managed Home Assistant WebSocket connection foundation (`home_assistant.py`, `/connections`), explicit read-only sensor discovery and configuration selection, and an explicitly initiated, consent-based experimental recording workflow (`recording.py`, `/record`). **CSI Lab never performs continuous household monitoring, background polling, automated localization, occupancy inference, participant identification, predictive modeling, raw CSI acquisition, or respiratory estimation.**
 
 ### Configuration variables
 
@@ -94,7 +94,19 @@ Tokens are never stored in SQLite, browser storage, cookies, URLs, HTML, Docker 
   - Unavailable, unknown, invalid-score, or disappeared entities in a subsequent discovery refresh trigger a **Needs attention** warning without silently deleting the saved selection.
   - **Clear saved configuration** (`POST /connections/config/clear`) removes only the saved HA sensor selection and keeps all imported experiments and global `sensor_aliases` intact.
 
-### Architectural decisions (Phases 0.3A & 0.3B)
+### Explicit experimental recording (Phase 0.3C)
+
+- **Workflow (`/record`)**:
+  1. Ensure a valid saved Home Assistant configuration (`1`–`16` `sensor.*_movement_score` entities and `1` `input_select.*csi_training_location` helper matching the active endpoint) exists on `/connections`.
+  2. Enter an experiment name (`1`–`100` chars), confirm explicit consent for all participants, and click **Start recording** (CSRF-protected `POST /record/start`).
+  3. **Preflight & initial snapshot**: CSI Lab opens a bounded `subscribe_entities` WebSocket subscription limited strictly to the selected `entity_ids`, verifies every selected sensor is available with a valid `[0, 1]` movement score, and requires the training-location helper to be in `Not Training` (CSI Lab never modifies the helper automatically). Existing snapshot sensor values are **not** recorded as measurements; only state changes occurring after recording enters `recording` are recorded.
+  4. **Browser-independent collection**: Collection runs server-side independently of browser refreshes or closed tabs; `/record/status` polls local CSI Lab state without opening extra Home Assistant connections, and an active recording banner appears across other pages. Conflicting connection tests, discovery runs, or saved-configuration edits are blocked (`409`) while recording is active.
+  5. **State-change & label semantics**: Only actual state changes (`s` present with authentic Home Assistant `lc` timestamps, preserving fractional seconds) are recorded—attribute-only updates, periodic synthetic samples, forward-filling, interpolation, and zero-filling unavailable sensors are never performed. Invalid, duplicate, conflicting, and out-of-order updates are tracked explicitly. If the location helper becomes `unavailable`, `unknown`, invalid, or removed, CSI Lab interrupts the recording rather than associating measurements with an uncertain location. An active final label at stop time is not automatically closed.
+  6. **Limits & failure handling**: Recordings stop automatically at **30 minutes** (monotonic clock) or **100,000 combined measurement + label rows** (`2 MiB` per subscription message frame), sending `unsubscribe_events` and closing cleanly. Connection loss, protocol failures, or shutdown mark the recording `interrupted` without auto-reconnecting or backfilling.
+  7. **Durable batching & recovery limitations**: Accepted rows flush incrementally to SQLite (`ha_recordings`, `ha_recording_samples`, `ha_recording_labels`) in batches of up to **25** events or **0.5 seconds**. Up to one uncommitted batch may be lost on abrupt `SIGKILL` process termination. On startup, CSI Lab reconciles any unfinished `starting`/`recording`/`stopping` draft as `interrupted` without reconnecting; advanced recovery UX remains planned for Phase 0.3D.
+  8. **Stop, save, or discard**: Stopped or interrupted drafts await explicit review. **Save experiment** atomically validates (requiring `>= 1` recorded measurement for every selected sensor so empty streams are neither fabricated nor silently dropped) and promotes the recording into `sessions` + `session_metadata` (`Direct HA recording` provenance) compatible with timeline, analysis, visits, diagnostics, aliases, and `/compare`. **Discard recording** requires explicit confirmation and deletes only the temporary draft, preserving experiments, aliases, and saved configuration.
+
+### Architectural decisions (Phases 0.3A–0.3C)
 
 - **WebSocket library**: Pinned `websockets==17.4` (BSD-3-Clause, zero transitive dependencies, pure Python + optional wheels for Python 3.11/3.12) instead of implementing RFC 6455 manually.
 - **Operator-managed secret files**: Configuration uses server environment variables and read-only secret files rather than browser-editable destinations or SQLite token storage to prevent SSRF and credential persistence in the experiment database.
@@ -114,7 +126,7 @@ This prototype has no application authentication. **Do not publish its port to t
 Remaining analytical and functional limitations:
 - **Event-weighted state-change statistics**: Home Assistant exports record state changes rather than fixed-rate samples; metrics summarize recorded state-change events, not time-weighted integrals of a continuous signal.
 - **Experimental independence**: Non-overlapping timestamps or repeated visits within one export do not establish experimental independence; CSI Lab reports overlap warnings and coverage diagnostics without certifying independence.
-- **No live Home Assistant data collection**: Offline CSV imports remain the only data ingestion path; Phases 0.3A and 0.3B add explicit WebSocket handshake testing and on-demand sensor/helper discovery & configuration only, with no event subscriptions or live measurement recording.
+- **No continuous background Home Assistant collection**: Offline CSV imports and explicitly started/stopped `/record` experiments are the only data ingestion paths; CSI Lab never polls or subscribes in the background while idle, and does not perform automated location inference, occupancy detection, or respiratory estimation.
 - **No automated location inference**: Manual location labels are treated as experimental annotations; no classification, prediction, occupancy inference, or respiratory estimation is implemented.
 - **No real user data**: No personal recordings or device identifiers are included with the source.
 
@@ -135,8 +147,9 @@ Install `pytest` and `httpx` for development tests, then run `python -m pytest -
 - **v0.2 (`v0.2.0`)**: Interactive signal timeline, descriptive signal analysis, tabbed experiment workspace, cross-experiment comparison, and variable sensor count support (1–16 sensors).
 - **v0.3 (in progress on `feature/v0.3-home-assistant`)**:
   - **Phase 0.3A**: Secure operator-managed Home Assistant WebSocket authentication foundation (`/connections`, `home_assistant.py`) without state retrieval or recording.
-  - **Phase 0.3B**: Explicit read-only Home Assistant entity discovery (`get_states`) and persistent selection of 1–16 `sensor.*_movement_score` entities and 1 `input_select.*csi_training_location` helper (`ha_sensor_config`).
-  - **Phase 0.3C (planned)**: Explicitly initiated and stopped experimental recording sessions using the saved Home Assistant sensor configuration and participant consent controls.
-  - **Subsequent v0.3 work**: Authenticated local access and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
+  - **Phase 0.3B (20/20 manual checks passed)**: Explicit read-only Home Assistant entity discovery (`get_states`) and persistent selection of 1–16 `sensor.*_movement_score` entities and 1 `input_select.*csi_training_location` helper (`ha_sensor_config`).
+  - **Phase 0.3C**: Explicitly initiated and stopped consent-based experimental recording sessions (`/record`, `recording.py`, `subscribe_entities`) with durable draft batching and atomic promotion into the experiment library.
+  - **Phase 0.3D (planned)**: Interrupted-draft recovery UX, deployment hardening/documentation polish, and release certification for `v0.3.0`.
+  - **Subsequent milestones**: Authenticated local access and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
 
 MIT license. See LICENSE.

@@ -43,13 +43,18 @@
 - Optional Compose override example (`compose.home-assistant.example.yaml`) preserving the offline-only default deployment and hardened container constraints.
 - **Remaining Phase 0.3A manual regression checks**: Browser UI verification of negative diagnostic states (e.g., `auth_invalid`, TLS/CA failure, refused/timeout), token rotation/revocation against a live instance, and narrow-screen/dark-mode visual inspection alongside Phase 0.3B acceptance.
 
-### Phase 0.3B — Home Assistant Sensor Discovery and Selection
+### Phase 0.3B — Home Assistant Sensor Discovery and Selection (20/20 manual checks passed)
 - Explicit, read-only `get_states` discovery in `home_assistant.py` reusing the Phase 0.3A authentication path, with separate 64 KiB auth and 8 MiB discovery frame limits, 50,000-entity inspection bounds, 128-sensor / 64-helper candidate limits, shared concurrency guard, and immediate discarding of unrelated household entities, numeric movement scores, and active location states.
 - Backward-compatible SQLite `ha_sensor_config` table persisting 1–16 sorted `sensor.*_movement_score` entity IDs, 1 `input_select.*csi_training_location` helper ID, non-secret normalized `connection_identity`, and timestamps across restarts without auto-selecting, auto-saving, or silently reusing selections across endpoint changes.
 - Expanded `/connections` discovery & selection workspace with CSRF-protected `Discover sensors` / `Refresh discovery`, `Save sensor configuration`, and `Clear saved configuration` actions, priority naming (`sensor_aliases` > HA `friendly_name` > canonical `entity_id`), live `N / 16` and `Saved` / `Unsaved changes` state (`static/connections.js`), and explicit `Needs attention` warnings for missing/unavailable/invalid saved entities.
 
-### Phase 0.3C — Planned Experimental Recording
-- Explicitly initiated and stopped recording sessions against the saved Home Assistant sensor and training-location helper configuration with participant consent controls, without always-on background tracking, automated inference, or prediction.
+### Phase 0.3C — Explicit Experimental Recording
+- Independently testable `RecordingManager` (`recording.py`) and `subscribe_entities` client primitives (`home_assistant.py`) implementing explicit lifecycle states (`idle`, `starting`, `recording`, `stopping`, `stopped`, `interrupted`, `saved`, `discarded`), preflight validation (requiring saved config matching active endpoint, explicit consent, available `[0, 1]` sensors, and `Not Training` helper state), and initial snapshot exclusion from recorded measurements.
+- State-change recording semantics preserving fractional Home Assistant `lc` timestamps, ignoring attribute-only updates, interrupting cleanly if the helper becomes unavailable/removed, and enforcing `30`-minute duration and `100,000`-row combined limits without automatic reconnection or backfill.
+- Durable incremental SQLite batching (`ha_recordings`, `ha_recording_samples`, `ha_recording_labels`, `session_metadata`), shared `persist_experiment()` atomic finalization refusing to fabricate placeholder samples for zero-measurement streams, startup reconciliation marking stale drafts `interrupted`, and responsive `/record` workspace (`static/record.js`) with local-only status polling and cross-page active recording banner.
+
+### Phase 0.3D — Planned Recovery and Release Certification
+- Interrupted-recording recovery review UX, end-to-end live-recording regression certification, and `v0.3.0` release preparation.
 
 ### Later v0.3 Milestones
 - Authenticated local access and explicit start/stop recording workflows with participant consent controls.

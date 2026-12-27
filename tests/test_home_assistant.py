@@ -132,6 +132,9 @@ class MockHAServer:
         slow_delay: float = 0.35,
         states_payload: list[dict] | None = None,
         discovery_mode: str = 'normal',
+        subscription_mode: str = 'normal',
+        initial_snapshot: dict | None = None,
+        subscription_events: list[dict] | None = None,
     ):
         self.expected_token = expected_token
         self.mode = mode
@@ -141,16 +144,22 @@ class MockHAServer:
         self.slow_delay = slow_delay
         self.states_payload = states_payload if states_payload is not None else []
         self.discovery_mode = discovery_mode
+        self.subscription_mode = subscription_mode
+        self.initial_snapshot = initial_snapshot
+        self.subscription_events = list(subscription_events) if subscription_events is not None else []
 
         self.port: int = 0
         self.connections: int = 0
         self.paths: list[str] = []
         self.received_messages: list[str] = []
         self.commands_received: list[str] = []
+        self.subscription_entity_ids: list[list[str]] = []
+        self.unsubscribed_count: int = 0
         self.clean_closes: int = 0
         self.started_event = threading.Event()
         self.in_handler_event = threading.Event()
         self.release_handler_event = threading.Event()
+        self._ws_send_queue: asyncio.Queue | None = None
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_future: asyncio.Future | None = None
@@ -230,6 +239,7 @@ class MockHAServer:
                 await websocket.send(json.dumps({'type': 'auth_ok', 'ha_version': self.ha_version}))
 
             # Wait for client commands or clean closure
+            sender_task = None
             try:
                 async for extra in websocket:
                     self.received_messages.append(extra)
@@ -302,11 +312,70 @@ class MockHAServer:
                                 'success': True,
                                 'result': self.states_payload,
                             }))
+                    elif cmd_type == 'subscribe_entities':
+                        req_id = cmd.get('id')
+                        eids = cmd.get('entity_ids')
+                        if isinstance(eids, list):
+                            self.subscription_entity_ids.append(list(eids))
+                        if self.subscription_mode == 'reject_subscription':
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': False,
+                                'error': {'code': 'not_supported', 'message': 'Denied'},
+                            }))
+                            continue
+                        await websocket.send(json.dumps({'id': req_id, 'type': 'result', 'success': True, 'result': None}))
+                        snap = self.initial_snapshot if self.initial_snapshot is not None else {}
+                        await websocket.send(json.dumps({'id': req_id, 'type': 'event', 'event': {'a': snap}}))
+                        self.in_handler_event.set()
+
+                        async def _pump_sub():
+                            for ev_body in self.subscription_events:
+                                await asyncio.sleep(0.01)
+                                await websocket.send(json.dumps({'id': req_id, 'type': 'event', 'event': ev_body}))
+                            if self.subscription_mode == 'drop_after_events':
+                                await websocket.close(code=1011, reason='Drop')
+                                return
+                            if self.subscription_mode == 'malformed_after_events':
+                                await websocket.send('{bad-sub-json')
+                                return
+                            while True:
+                                item = await self._ws_send_queue.get()
+                                if item is None:
+                                    break
+                                if item == '__DROP__':
+                                    await websocket.close(code=1011, reason='Drop')
+                                    return
+                                if isinstance(item, str):
+                                    await websocket.send(item)
+                                else:
+                                    await websocket.send(json.dumps({'id': req_id, 'type': 'event', 'event': item}))
+
+                        sender_task = asyncio.create_task(_pump_sub())
+                    elif cmd_type == 'unsubscribe_events':
+                        self.unsubscribed_count += 1
+                        if self._ws_send_queue is not None:
+                            await self._ws_send_queue.put(None)
+                        await websocket.send(json.dumps({'id': cmd.get('id'), 'type': 'result', 'success': True, 'result': None}))
                 self.clean_closes += 1
             except ConnectionClosedOK:
                 self.clean_closes += 1
+            finally:
+                if sender_task is not None and not sender_task.done():
+                    sender_task.cancel()
         except Exception:
             pass
+
+    def push_event(self, event_body):
+        """Thread-safe push of an incremental subscribe_entities event dict onto the active socket."""
+        if self._loop and self._ws_send_queue is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._ws_send_queue.put_nowait, event_body)
+
+    def drop_connection(self):
+        """Thread-safe abrupt server-side WebSocket drop."""
+        if self._loop and self._ws_send_queue is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._ws_send_queue.put_nowait, '__DROP__')
 
     def _run(self):
         mock_logger = logging.getLogger('csi_lab.mock_ha_server')
@@ -314,6 +383,7 @@ class MockHAServer:
         mock_logger.propagate = False
 
         async def main():
+            self._ws_send_queue = asyncio.Queue()
             self._stop_future = asyncio.get_running_loop().create_future()
             async with ws_serve(
                 self._handler,
@@ -764,7 +834,7 @@ def test_connections_ui_csrf_and_no_auto_connect(tmp_path, monkeypatch):
         # Navigation & page rendering must NEVER auto-connect
         home = client.get('/')
         assert home.status_code == 200
-        assert '<a href="/compare">Compare</a><a href="/connections">Connections</a><a href="/about">About</a>' in home.text
+        assert '<a href="/compare">Compare</a><a href="/connections">Connections</a><a href="/record">Record</a><a href="/about">About</a>' in home.text
 
         conn_page = client.get('/connections')
         assert conn_page.status_code == 200
@@ -867,8 +937,21 @@ input_select.csi_training_location,Not Training,2026-12-23T12:00:10Z
 
     # Verify SQLite holds only the imported experiment and zero tokens or connection records
     with closing(sqlite3.connect(db_path)) as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert tables == {'sessions', 'samples', 'labels', 'sensor_aliases', 'ha_sensor_config'}
+        tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if r[0] != 'sqlite_sequence'
+        }
+        assert tables == {
+            'sessions',
+            'samples',
+            'labels',
+            'sensor_aliases',
+            'ha_sensor_config',
+            'ha_recordings',
+            'ha_recording_samples',
+            'ha_recording_labels',
+            'session_metadata',
+        }
         assert conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM labels').fetchone()[0] == 2

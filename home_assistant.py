@@ -61,6 +61,10 @@ HA_MAX_VERSION_LENGTH = 64
 HA_MAX_ENTITY_ID_LENGTH = 255
 HA_MAX_FRIENDLY_NAME_LENGTH = 100
 HA_MAX_LABEL_LENGTH = 100
+HA_SUBSCRIPTION_MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+HA_RECORDING_PING_INTERVAL_SECONDS = 20.0
+HA_RECORDING_PING_TIMEOUT_SECONDS = 20.0
+RECOGNIZED_INACTIVE_HELPER_STATES = frozenset({'not training'})
 
 STATUS_NOT_CONFIGURED = 'not_configured'
 STATUS_INVALID_URL = 'invalid_url'
@@ -112,7 +116,15 @@ class HAConfigError(Exception):
 
 
 class _HAProtocolError(Exception):
-    """Sanitized WebSocket protocol error raised during handshake validation."""
+    """Sanitized WebSocket protocol error raised during handshake or subscription."""
+
+
+class HAPreflightError(Exception):
+    """Sanitized preflight validation error raised before recording enters active state."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
 
 
 class _NoRedirectConnect(_ws_connect):
@@ -1230,3 +1242,171 @@ async def discover_ha_entities(
         )
     finally:
         token = None
+
+
+def parse_ha_timestamp(raw_ts: Any) -> float | None:
+    """Parse a Home Assistant compressed-state timestamp (POSIX float/int or TZ-aware ISO-8601)."""
+    if isinstance(raw_ts, bool) or raw_ts is None:
+        return None
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return val
+    if isinstance(raw_ts, str):
+        text = raw_ts.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        ts = parsed.timestamp()
+        if not math.isfinite(ts) or ts <= 0:
+            return None
+        return float(ts)
+    return None
+
+
+async def open_ha_subscription(
+    ws: Any,
+    entity_ids: list[str],
+    *,
+    request_id: int = 1,
+    sub_timeout: float = HA_DISCOVERY_TIMEOUT_SECONDS,
+    sub_max_bytes: int = HA_SUBSCRIPTION_MAX_MESSAGE_BYTES,
+) -> dict[str, Any]:
+    """Send subscribe_entities for explicit entity_ids, validate ack, and return initial snapshot 'a'."""
+    ws.protocol.max_message_size = sub_max_bytes
+    ws.protocol.max_fragment_size = sub_max_bytes
+
+    await asyncio.wait_for(
+        ws.send(json.dumps({
+            'id': request_id,
+            'type': 'subscribe_entities',
+            'entity_ids': list(entity_ids),
+        })),
+        timeout=sub_timeout,
+    )
+
+    # Receive subscription acknowledgement (and tolerate snapshot if server sends event immediately after result)
+    raw_ack = await asyncio.wait_for(ws.recv(), timeout=sub_timeout)
+    if not isinstance(raw_ack, str):
+        raise _HAProtocolError('Home Assistant sent binary data instead of subscribe_entities acknowledgement.')
+    try:
+        ack = json.loads(raw_ack)
+    except json.JSONDecodeError as exc:
+        raise _HAProtocolError('Home Assistant returned malformed JSON for subscribe_entities acknowledgement.') from exc
+    if not isinstance(ack, dict):
+        raise _HAProtocolError('Unexpected subscribe_entities acknowledgement structure.')
+    ack_id = ack.get('id')
+    if isinstance(ack_id, bool) or ack_id != request_id:
+        raise _HAProtocolError('Mismatched command ID in subscribe_entities acknowledgement.')
+    if ack.get('type') != 'result' or ack.get('success') is not True:
+        raise _HAProtocolError('Home Assistant rejected the subscribe_entities subscription request.')
+
+    raw_snap = await asyncio.wait_for(ws.recv(), timeout=sub_timeout)
+    if not isinstance(raw_snap, str):
+        raise _HAProtocolError('Home Assistant sent binary data instead of the initial entity snapshot.')
+    try:
+        snap_msg = json.loads(raw_snap)
+    except json.JSONDecodeError as exc:
+        raise _HAProtocolError('Home Assistant returned malformed JSON for initial subscription snapshot.') from exc
+    if not isinstance(snap_msg, dict):
+        raise _HAProtocolError('Unexpected initial subscription snapshot structure.')
+    snap_id = snap_msg.get('id')
+    if isinstance(snap_id, bool) or snap_id != request_id or snap_msg.get('type') != 'event':
+        raise _HAProtocolError('Unexpected message while waiting for initial subscribe_entities snapshot.')
+    event_obj = snap_msg.get('event')
+    if not isinstance(event_obj, dict):
+        raise _HAProtocolError('Missing event payload in initial subscribe_entities snapshot.')
+    added = event_obj.get('a')
+    if not isinstance(added, dict):
+        raise _HAProtocolError('Initial subscribe_entities snapshot did not contain an added ("a") entity map.')
+    return added
+
+
+def validate_subscription_preflight(
+    snapshot_added: dict[str, Any],
+    selected_sensors: list[str],
+    label_entity: str,
+    *,
+    secret: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Validate selected sensors and helper from the initial subscribe_entities snapshot.
+
+    Returns (initial_helper_label, per_sensor_status_map) or raises HAPreflightError.
+    Does not emit measurement rows from snapshot values.
+    """
+    sensor_statuses: dict[str, str] = {}
+    for eid in selected_sensors:
+        entry = snapshot_added.get(eid)
+        if not isinstance(entry, dict):
+            raise HAPreflightError(
+                f'Selected sensor {eid} was not present in the Home Assistant subscription snapshot.'
+            )
+        avail, valid_score = parse_movement_score_state(entry.get('s'))
+        if avail in {'unavailable', 'unknown'}:
+            raise HAPreflightError(
+                f'Selected sensor {eid} is currently {avail} in Home Assistant.'
+            )
+        if not valid_score:
+            raise HAPreflightError(
+                f'Selected sensor {eid} does not have a valid movement score (0–1) during preflight.'
+            )
+        sensor_statuses[eid] = 'available'
+
+    helper_entry = snapshot_added.get(label_entity)
+    if not isinstance(helper_entry, dict):
+        raise HAPreflightError(
+            f'Selected training-location helper {label_entity} was not present in the Home Assistant subscription snapshot.'
+        )
+    raw_label = helper_entry.get('s')
+    if not isinstance(raw_label, str):
+        raise HAPreflightError(
+            f'Selected training-location helper {label_entity} reported a non-text state during preflight.'
+        )
+    cleaned_label = _sanitize_display_text(raw_label, HA_MAX_LABEL_LENGTH + 1, secret) or ''
+    folded = cleaned_label.casefold()
+    if folded in {'unavailable', 'unknown'}:
+        raise HAPreflightError(
+            f'Selected training-location helper {label_entity} is currently {folded} in Home Assistant.'
+        )
+    if folded not in RECOGNIZED_INACTIVE_HELPER_STATES:
+        shown = cleaned_label[:40] if cleaned_label else '(empty)'
+        raise HAPreflightError(
+            f'Training-location helper {label_entity} must be set to "Not Training" before starting a recording '
+            f'(current state: "{shown}"). Switch the helper to Not Training in Home Assistant and retry.'
+        )
+    return cleaned_label, sensor_statuses
+
+
+async def unsubscribe_and_close(
+    ws: Any,
+    *,
+    subscription_id: int = 1,
+    unsub_id: int = 2,
+    timeout: float = HA_CLOSE_TIMEOUT_SECONDS,
+) -> None:
+    """Best-effort send unsubscribe_events and close the WebSocket cleanly within bounded timeout."""
+    try:
+        await asyncio.wait_for(
+            ws.send(json.dumps({
+                'id': unsub_id,
+                'type': 'unsubscribe_events',
+                'subscription': subscription_id,
+            })),
+            timeout=min(1.0, timeout),
+        )
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(ws.close(), timeout=timeout)
+    except Exception:
+        try:
+            if getattr(ws, 'transport', None) is not None:
+                ws.transport.abort()
+        except Exception:
+            pass

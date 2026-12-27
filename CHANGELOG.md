@@ -5,6 +5,11 @@ All notable changes to CSI Lab are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Explicit experimental recording (Phase 0.3C)**:
+  - Added `recording.py` (`RecordingManager`) and `subscribe_entities` protocol helpers in `home_assistant.py` for explicitly started, consent-confirmed, browser-independent recordings bounded to 30 minutes and 100,000 combined rows across 1–16 selected `sensor.*_movement_score` sensors and 1 `input_select.*csi_training_location` helper (preflight requiring `Not Training`, excluding initial snapshot sensor values, preserving fractional `lc` timestamps, ignoring attribute-only updates, and interrupting safely if the helper becomes unavailable or connection drops).
+  - Added backward-compatible SQLite tables (`ha_recordings`, `ha_recording_samples`, `ha_recording_labels`, `session_metadata`), incremental batch persistence (`25` events / `0.5s`), startup reconciliation marking orphaned active drafts `interrupted` without reconnecting, and unified `persist_experiment()` finalization path refusing to fabricate samples for empty streams.
+  - Added `/record` workspace (`static/record.js`), `Record` top-level navigation entry, local-only `GET /record/status` polling, cross-page active recording banner, CSRF-protected `/record/start`, `/record/stop`, `/record/{id}/save`, and `/record/{id}/discard`, and configuration-concurrency blocking (`409`) while recording is active.
+  - Updated `Dockerfile` to copy `recording.py` and added `tests/test_recording.py` covering preflight, protocol deltas, limits, interruptions, durability, atomic save/discard, CSRF, and downstream timeline/analysis/compare compatibility.
 - **Home Assistant sensor discovery & selection (Phase 0.3B)**:
   - Extended `home_assistant.py` with explicit, read-only `discover_ha_entities()` (`get_states`) reusing Phase 0.3A authentication, maintaining a 64 KiB auth frame limit while bounding discovery responses to 8 MiB, 50,000 inspected entities, 128 sensor candidates, and 64 helper candidates, and immediately discarding unrelated entities, numeric scores, and active location states.
   - Added backward-compatible SQLite `ha_sensor_config` table persisting a single Home Assistant selection (1–16 `sensor.*_movement_score` entities, 1 `input_select.*csi_training_location` helper, normalized `connection_identity`, timestamps) across restarts.
