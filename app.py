@@ -3,6 +3,7 @@ import csv
 import hashlib
 import html
 import io
+import json
 import math
 import os
 import secrets
@@ -38,7 +39,12 @@ from home_assistant import (
     ENV_HA_CA_FILE,
     ENV_HA_TOKEN_FILE,
     ENV_HA_URL,
+    HA_DISCOVERY_MAX_MESSAGE_BYTES,
+    HA_MAX_LABEL_LENGTH,
+    discover_ha_entities,
     inspect_ha_config,
+    is_movement_score_entity,
+    is_training_location_entity,
     test_ha_connection,
 )
 
@@ -60,7 +66,16 @@ CSS = '''
 .hdr-left{display:flex;flex-wrap:wrap;align-items:center;gap:18px}.top-nav{display:flex;flex-wrap:wrap;gap:6px}.top-nav a{font-size:14px;font-weight:600;padding:6px 11px;border-radius:8px;color:var(--ink);text-decoration:none;border:1px solid transparent}.top-nav a:hover{border-color:var(--line)}.top-nav a[aria-current="page"]{background:var(--soft);color:var(--accent);border-color:var(--accent)}
 .tablist{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--line);padding-bottom:10px;margin:18px 0 4px}.tablist button{margin-top:0;padding:8px 14px;font-size:14px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px}.tablist button[aria-selected="true"]{background:var(--accent);color:var(--bg);border-color:var(--accent)}.tablist button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .cmp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin:12px 0}.cmp-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);cursor:pointer;font-weight:400!important;margin:0!important}.cmp-item input{margin-top:3px;accent-color:var(--accent);flex:0 0 auto}.cmp-item-meta{display:flex;flex-direction:column;gap:2px;font-size:13px}.cmp-item-meta strong{font-size:14px}.section-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.section-hdr h2{margin:0}
-@media(max-width:640px){header{flex-direction:column;align-items:flex-start}.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}.tablist button{padding:7px 11px;font-size:13px}}
+.ha-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}.ha-actions form{margin:0}.ha-actions button{margin-top:0}
+.ha-sensor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:12px 0}
+.ha-sensor-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);cursor:pointer;font-weight:400!important;margin:0!important}
+.ha-sensor-item:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.ha-sensor-item input{margin-top:3px;accent-color:var(--accent);flex:0 0 auto}
+.ha-sensor-meta{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:13px}
+.ha-sensor-meta strong{font-size:14px;overflow-wrap:anywhere}
+.ha-opt-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.ha-opt-pill{display:inline-block;padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);font-size:12px;overflow-wrap:anywhere}
+@media(max-width:640px){header{flex-direction:column;align-items:flex-start}.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}.tablist button{padding:7px 11px;font-size:13px}.ha-sensor-grid{grid-template-columns:1fr}}
 '''
 
 
@@ -108,8 +123,8 @@ def parse_csv(blob):
         if i > MAX_ROWS:
             raise ValueError('The CSV exceeds the 100,000-row limit.')
         entity, state = (row.get('entity_id') or '').strip(), (row.get('state') or '').strip()
-        sensor = entity.startswith('sensor.') and entity.endswith('_movement_score')
-        label = entity.startswith('input_select.') and entity.endswith('csi_training_location')
+        sensor = is_movement_score_entity(entity)
+        label = is_training_location_entity(entity)
         if not (sensor or label):
             ignored += 1
             continue
@@ -123,7 +138,7 @@ def parse_csv(blob):
                     raise ValueError('Invalid score')
                 samples[entity].append((t, value))
             else:
-                if len(state) > 100:
+                if len(state) > HA_MAX_LABEL_LENGTH:
                     raise ValueError('Invalid label')
                 labels[entity].append((t, state))
         except (ValueError, OverflowError):
@@ -164,6 +179,7 @@ CREATE TABLE IF NOT EXISTS samples(session_id INTEGER NOT NULL REFERENCES sessio
 CREATE INDEX IF NOT EXISTS sample_lookup ON samples(session_id, entity, ts);
 CREATE TABLE IF NOT EXISTS labels(session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, ts REAL NOT NULL, room TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sensor_aliases(entity TEXT PRIMARY KEY, alias TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ha_sensor_config(id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL, connection_identity TEXT NOT NULL, label_entity TEXT NOT NULL, sensor_entities_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 '''
 
 
@@ -182,12 +198,334 @@ app.mount('/static', StaticFiles(directory=Path(__file__).resolve().parent / 'st
 CSRF = secrets.token_urlsafe(32)
 _HA_TEST_GUARD = threading.Lock()
 _LAST_HA_TEST_RESULT = None
+_LAST_HA_DISCOVERY = None
+_LAST_HA_DISCOVERY_STATUS = None
+_LAST_HA_CONFIG_NOTICE = None
 
 
 def reset_ha_test_state():
-    """Clear process-local connection test status (used by automated tests)."""
-    global _LAST_HA_TEST_RESULT
+    """Clear process-local connection test and discovery status (used by automated tests)."""
+    global _LAST_HA_TEST_RESULT, _LAST_HA_DISCOVERY, _LAST_HA_DISCOVERY_STATUS, _LAST_HA_CONFIG_NOTICE
     _LAST_HA_TEST_RESULT = None
+    _LAST_HA_DISCOVERY = None
+    _LAST_HA_DISCOVERY_STATUS = None
+    _LAST_HA_CONFIG_NOTICE = None
+
+
+def load_ha_sensor_config(conn):
+    """Load the persisted single-profile Home Assistant sensor selection from SQLite."""
+    row = conn.execute('SELECT * FROM ha_sensor_config WHERE id = 1').fetchone()
+    if not row:
+        return None
+    try:
+        sensors = json.loads(row['sensor_entities_json'])
+    except (ValueError, TypeError):
+        sensors = []
+    if not isinstance(sensors, list):
+        sensors = []
+    return {
+        'schema_version': row['schema_version'],
+        'connection_identity': row['connection_identity'],
+        'label_entity': row['label_entity'],
+        'sensors': sorted(str(s) for s in sensors),
+        'created_at': row['created_at'],
+        'updated_at': row['updated_at'],
+    }
+
+
+def _sensor_display_name(entity_id, friendly_name, alias):
+    if alias:
+        return alias, 'CSI Lab alias'
+    if friendly_name:
+        return friendly_name, 'Home Assistant friendly name'
+    return entity_id, 'Entity ID'
+
+
+def _availability_badge_html(availability, valid_score=None):
+    if availability == 'available':
+        if valid_score is True:
+            return '<span class="badge ok">Available · valid score</span>'
+        return '<span class="badge ok">Available</span>'
+    if availability == 'invalid_state':
+        return '<span class="badge warn">Available · invalid score</span>'
+    if availability == 'unknown':
+        return '<span class="badge warn">Unknown</span>'
+    return '<span class="badge warn">Unavailable</span>'
+
+
+def _render_discovery_and_config_section(cfg, conn):
+    global _LAST_HA_CONFIG_NOTICE
+    notice = _LAST_HA_CONFIG_NOTICE
+    _LAST_HA_CONFIG_NOTICE = None
+
+    discovery = _LAST_HA_DISCOVERY
+    if discovery is not None and discovery.get('config_fingerprint') != cfg['config_fingerprint']:
+        discovery = None
+
+    discovery_status = _LAST_HA_DISCOVERY_STATUS
+    if discovery_status is not None and discovery_status.get('config_fingerprint') != cfg['config_fingerprint']:
+        discovery_status = None
+
+    saved_cfg = load_ha_sensor_config(conn)
+    identity_mismatch = bool(
+        saved_cfg is not None and saved_cfg['connection_identity'] != cfg['ws_endpoint']
+    )
+
+    entity_pool = set()
+    if saved_cfg:
+        entity_pool.update(saved_cfg['sensors'])
+    if discovery:
+        entity_pool.update(s['entity_id'] for s in discovery['sensors'])
+    aliases = load_aliases(conn, sorted(entity_pool)) if entity_pool else {}
+
+    discovered_sensor_map = {s['entity_id']: s for s in discovery['sensors']} if discovery else {}
+    discovered_helper_map = {h['entity_id']: h for h in discovery['helpers']} if discovery else {}
+
+    attention_issues = []
+    if saved_cfg is None:
+        config_badge = '<span class="badge">Unsaved</span>'
+    elif identity_mismatch:
+        config_badge = '<span class="badge warn">Different endpoint</span>'
+    elif discovery is None:
+        config_badge = '<span class="badge ok">Saved</span>'
+    else:
+        missing_sensors = [e for e in saved_cfg['sensors'] if e not in discovered_sensor_map]
+        unhealthy_sensors = [
+            (e, discovered_sensor_map[e]['availability'])
+            for e in saved_cfg['sensors']
+            if e in discovered_sensor_map and (
+                discovered_sensor_map[e]['availability'] != 'available'
+                or not discovered_sensor_map[e]['valid_score']
+            )
+        ]
+        missing_helper = saved_cfg['label_entity'] not in discovered_helper_map
+        unhealthy_helper = (
+            saved_cfg['label_entity'] in discovered_helper_map
+            and (
+                discovered_helper_map[saved_cfg['label_entity']]['availability'] != 'available'
+                or bool(discovered_helper_map[saved_cfg['label_entity']].get('options_issue'))
+            )
+        )
+        if missing_sensors:
+            attention_issues.append(
+                'Missing saved sensor(s) in latest discovery: '
+                + ', '.join(f'<code>{esc(e)}</code>' for e in missing_sensors)
+            )
+        if unhealthy_sensors:
+            attention_issues.append(
+                'Unavailable or invalid-score saved sensor(s): '
+                + ', '.join(f'<code>{esc(e)}</code> ({esc(av)})' for e, av in unhealthy_sensors)
+            )
+        if missing_helper:
+            attention_issues.append(
+                f'Missing saved training-location helper in latest discovery: <code>{esc(saved_cfg["label_entity"])}</code>'
+            )
+        elif unhealthy_helper:
+            h_obj = discovered_helper_map[saved_cfg['label_entity']]
+            reason = h_obj.get('options_issue') or h_obj['availability']
+            attention_issues.append(
+                f'Saved training-location helper needs attention: <code>{esc(saved_cfg["label_entity"])}</code> ({esc(reason)})'
+            )
+        config_badge = '<span class="badge warn">Needs attention</span>' if attention_issues else '<span class="badge ok">Saved</span>'
+
+    banners = []
+    if notice:
+        banners.append(f'<div class="diag-item ok"><span class="badge ok">Updated</span>{esc(notice)}</div>')
+    if discovery_status is not None and not discovery_status.get('ok'):
+        banners.append(
+            f'<div class="diag-item err"><span class="badge err">{esc(discovery_status["status_label"])}</span>'
+            f'{esc(discovery_status["message"])}</div>'
+        )
+    if identity_mismatch:
+        banners.append(
+            f'<div class="diag-item warn"><span class="badge warn">Different endpoint</span>'
+            f'Saved sensor configuration belongs to Home Assistant endpoint '
+            f'(<code>{esc(saved_cfg["connection_identity"])}</code>) and is not active for the current '
+            f'configuration. Discover sensors for the current endpoint and save, or clear the saved configuration.</div>'
+        )
+    if attention_issues:
+        banners.append(
+            '<div class="diag-item warn"><span class="badge warn">Needs attention</span>'
+            'Saved configuration contains entities that are missing, unavailable, or have invalid states in the '
+            'latest discovery snapshot (preserved without silent removal):<ul>'
+            + ''.join(f'<li>{item}</li>' for item in attention_issues)
+            + '</ul></div>'
+        )
+
+    discover_label = 'Refresh discovery' if discovery is not None else 'Discover sensors'
+    discover_disabled = '' if cfg['configured'] else ' disabled'
+    last_disc_ts = esc(discovery['discovered_at']) if discovery else 'Not discovered yet'
+    disc_sensor_cnt = f'{len(discovery["sensors"])}' if discovery else '—'
+    disc_helper_cnt = f'{len(discovery["helpers"])}' if discovery else '—'
+    inspected_cnt = f'{discovery["total_entities_inspected"]:,}' if discovery else '—'
+    disc_limit_mib = HA_DISCOVERY_MAX_MESSAGE_BYTES // (1024 * 1024)
+
+    saved_summary_html = ''
+    if saved_cfg is not None:
+        saved_sensor_list = ''.join(
+            f'<li><strong>{esc(_sensor_display_name(e, (discovered_sensor_map.get(e) or {}).get("friendly_name"), aliases.get(e))[0])}</strong> '
+            f'· <code>{esc(e)}</code></li>'
+            for e in saved_cfg['sensors']
+        )
+        helper_fn = (discovered_helper_map.get(saved_cfg['label_entity']) or {}).get('friendly_name')
+        helper_disp = helper_fn or saved_cfg['label_entity']
+        saved_summary_html = f'''
+<div class="diag-item">
+  <div class="section-hdr"><strong>Saved sensor configuration</strong>{config_badge}</div>
+  <p class="muted"><small>Endpoint: <code>{esc(saved_cfg["connection_identity"])}</code> · Updated {esc(saved_cfg["updated_at"])}</small></p>
+  <p><strong>Training-location helper:</strong> {esc(helper_disp)} (<code>{esc(saved_cfg["label_entity"])}</code>)</p>
+  <p><strong>Movement-score sensors ({len(saved_cfg["sensors"])} / {MAX_SENSORS}):</strong></p>
+  <ul>{saved_sensor_list}</ul>
+</div>'''
+
+    clear_form_html = ''
+    if saved_cfg is not None:
+        clear_form_html = f'''
+<form id="ha-clear-form" action="/connections/config/clear" method="post">
+  <input type="hidden" name="token" value="{CSRF}">
+  <button type="submit" class="danger" id="ha-clear-btn">Clear saved configuration</button>
+</form>'''
+
+    selection_form_html = ''
+    if discovery is not None:
+        active_saved_sensors = set(saved_cfg['sensors']) if (saved_cfg and not identity_mismatch) else set()
+        active_saved_helper = saved_cfg['label_entity'] if (saved_cfg and not identity_mismatch) else ''
+
+        # Include discovered sensors plus any missing saved sensors so disappeared entities are never silently dropped.
+        all_sensor_ids = sorted(set(discovered_sensor_map) | active_saved_sensors)
+        sensor_cards = []
+        for idx, eid in enumerate(all_sensor_ids, 1):
+            cand = discovered_sensor_map.get(eid)
+            checked_attr = ' checked' if eid in active_saved_sensors else ''
+            if cand is None:
+                disp_name, name_src = _sensor_display_name(eid, None, aliases.get(eid))
+                avail_badge = '<span class="badge err">Missing in latest discovery</span>'
+            else:
+                disp_name, name_src = _sensor_display_name(eid, cand['friendly_name'], aliases.get(eid))
+                avail_badge = _availability_badge_html(cand['availability'], cand['valid_score'])
+            sensor_cards.append(
+                f'<label class="ha-sensor-item" for="ha-sensor-{idx}">'
+                f'<input type="checkbox" class="ha-sensor-cb" id="ha-sensor-{idx}" name="sensors" value="{esc(eid)}"{checked_attr}>'
+                f'<span class="ha-sensor-meta">'
+                f'<strong>{esc(disp_name)}</strong>'
+                f'<span class="muted"><small>{esc(name_src)}</small></span>'
+                f'<code>{esc(eid)}</code>'
+                f'<span>{avail_badge}</span>'
+                f'</span></label>'
+            )
+
+        if not all_sensor_ids:
+            sensors_block = (
+                '<p class="note">No eligible <code>sensor.*_movement_score</code> entities were found in the '
+                'latest Home Assistant state snapshot.</p>'
+            )
+        else:
+            sensors_block = f'<div class="ha-sensor-grid" id="ha-sensor-grid">{"".join(sensor_cards)}</div>'
+
+        all_helper_ids = sorted(set(discovered_helper_map) | ({active_saved_helper} if active_saved_helper else set()))
+        helper_options_html = ['<option value="">-- Select training-location helper --</option>']
+        helper_detail_blocks = []
+        for hid in all_helper_ids:
+            hcand = discovered_helper_map.get(hid)
+            selected_attr = ' selected' if hid == active_saved_helper else ''
+            if hcand is None:
+                label_txt = f'{hid} (Missing in latest discovery)'
+                helper_detail_blocks.append(
+                    f'<div class="diag-item warn ha-helper-opts" data-helper-entity="{esc(hid)}"{" hidden" if hid != active_saved_helper else ""}>'
+                    f'<span class="badge err">Missing in latest discovery</span>'
+                    f'Saved helper <code>{esc(hid)}</code> was not returned in the latest discovery snapshot.</div>'
+                )
+            else:
+                h_name = hcand['friendly_name'] or hid
+                label_txt = f'{h_name} ({hid}) [{hcand["availability"]}]'
+                opts_pills = ''.join(f'<span class="ha-opt-pill">{esc(opt)}</span>' for opt in hcand['options'])
+                if not opts_pills:
+                    opts_pills = '<span class="muted">No configured options reported.</span>'
+                issue_html = (
+                    f'<p class="muted"><small>Note: {esc(hcand["options_issue"])}</small></p>'
+                    if hcand.get('options_issue') else ''
+                )
+                helper_detail_blocks.append(
+                    f'<div class="diag-item ha-helper-opts" data-helper-entity="{esc(hid)}"{" hidden" if hid != active_saved_helper else ""}>'
+                    f'<div>{_availability_badge_html(hcand["availability"])} <strong>Configured helper options</strong> '
+                    f'({len(hcand["options"])})</div>'
+                    f'{issue_html}'
+                    f'<div class="ha-opt-list">{opts_pills}</div>'
+                    f'</div>'
+                )
+            helper_options_html.append(f'<option value="{esc(hid)}"{selected_attr}>{esc(label_txt)}</option>')
+
+        if not all_helper_ids:
+            helpers_block = (
+                '<p class="note">No eligible <code>input_select.*csi_training_location</code> helper was found '
+                'in the latest Home Assistant state snapshot.</p>'
+            )
+        else:
+            helpers_block = (
+                f'<label for="ha-helper-select">Training-location helper (select exactly 1)</label>'
+                f'<select id="ha-helper-select" name="label_entity" required>{"".join(helper_options_html)}</select>'
+                f'{"".join(helper_detail_blocks)}'
+            )
+
+        initial_dirty_label = 'Saved' if (saved_cfg and not identity_mismatch) else 'Unsaved'
+        initial_dirty_cls = 'ok' if (saved_cfg and not identity_mismatch) else ''
+        baseline_sensors_csv = ','.join(sorted(active_saved_sensors))
+        save_disabled = '' if (all_sensor_ids and all_helper_ids) else ' disabled'
+        selection_form_html = f'''
+<form id="ha-config-form" action="/connections/config/save" method="post"
+      data-max-sensors="{MAX_SENSORS}"
+      data-min-sensors="{MIN_SENSORS}"
+      data-baseline-sensors="{esc(baseline_sensors_csv)}"
+      data-baseline-helper="{esc(active_saved_helper)}"
+      data-has-saved="{"1" if (saved_cfg and not identity_mismatch) else "0"}">
+  <input type="hidden" name="token" value="{CSRF}">
+  <div class="section-hdr">
+    <h3>Movement-score sensors ({MIN_SENSORS}–{MAX_SENSORS})</h3>
+    <div>
+      <span id="ha-selected-count" class="badge">{len(active_saved_sensors)} / {MAX_SENSORS} selected</span>
+      <span id="ha-config-dirty-badge" class="badge {initial_dirty_cls}">{initial_dirty_label}</span>
+    </div>
+  </div>
+  <p class="muted" aria-live="polite"><small id="ha-selection-limit-msg">Discovery availability reflects the snapshot time only and is not continuously polled. Display order is canonical by entity ID.</small></p>
+  {sensors_block}
+  <h3>Training-location helper</h3>
+  {helpers_block}
+  <div class="ha-actions">
+    <button type="submit" id="ha-save-btn"{save_disabled}>Save sensor configuration</button>
+  </div>
+</form>'''
+    elif cfg['configured']:
+        selection_form_html = (
+            '<p class="note">Click <strong>Discover sensors</strong> to fetch an explicit one-time '
+            '<code>get_states</code> snapshot and configure between 1 and 16 movement-score sensors and 1 '
+            'training-location helper.</p>'
+        )
+
+    return f'''<section class="panel" id="ha-discovery-panel">
+  <div class="section-hdr"><h2>Sensor discovery &amp; selection</h2>{config_badge}</div>
+  <p class="muted">Explicit, read-only discovery of <code>sensor.*_movement_score</code> entities and <code>input_select.*csi_training_location</code> helpers. CSI Lab never starts discovery automatically and does not retain measurements or location states in this phase.</p>
+  <div class="ha-actions">
+    <form id="ha-discover-form" action="/connections/discover" method="post">
+      <input type="hidden" name="token" value="{CSRF}">
+      <button type="submit" id="ha-discover-btn"{discover_disabled}>{discover_label}</button>
+    </form>
+    {clear_form_html}
+  </div>
+  <div class="scroll">
+    <table>
+      <tbody>
+        <tr><th>Last successful discovery</th><td>{last_disc_ts}</td></tr>
+        <tr><th>Discovered eligible sensors</th><td>{disc_sensor_cnt}</td></tr>
+        <tr><th>Discovered location helpers</th><td>{disc_helper_cnt}</td></tr>
+        <tr><th>Entities inspected in snapshot</th><td>{inspected_cnt}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="diag-list">{"".join(banners)}</div>
+  {saved_summary_html}
+  {selection_form_html}
+  <p class="muted"><small>Discovery snapshot ceiling: {disc_limit_mib} MiB per response. Clearing saved configuration preserves all imported experiments and global sensor aliases. Movement scores are derived metrics exported from Home Assistant, not raw CSI.</small></p>
+</section>'''
 
 
 @app.middleware('http')
@@ -319,6 +657,9 @@ def connections_page():
                 'WebSocket authentication handshake. CSI Lab never connects automatically on startup or page load.</div>'
             )
 
+    with closing(db()) as conn:
+        discovery_section_html = _render_discovery_and_config_section(cfg, conn)
+
     body = f'''<h1>Connections</h1>
 <p class="muted">Operator-managed Home Assistant WebSocket connectivity and authentication verification. Offline CSV imports and experiment reviews continue to work without configuring Home Assistant.</p>
 <section class="panel">
@@ -346,6 +687,7 @@ def connections_page():
   </form>
   <p class="muted"><small>Each test opens a single bounded WebSocket connection to <code>/api/websocket</code>, completes the <code>auth_required</code> / <code>auth</code> handshake, and closes immediately. No events are subscribed, no entity states are retrieved, and no experimental data is recorded.</small></p>
 </section>
+{discovery_section_html}
 <section class="panel">
   <h2>Operator configuration &amp; security boundary</h2>
   <ul>
@@ -380,6 +722,137 @@ async def connections_test(token: str = Form(...)):
         _LAST_HA_TEST_RESULT = result
     finally:
         _HA_TEST_GUARD.release()
+    return RedirectResponse('/connections', status_code=303)
+
+
+@app.post('/connections/discover')
+async def connections_discover(token: str = Form(...)):
+    csrf(token)
+    if not _HA_TEST_GUARD.acquire(blocking=False):
+        return page(
+            'Home Assistant operation in progress',
+            '<h1>Home Assistant operation already in progress</h1>'
+            '<p>Another connection test or discovery request is currently running. Wait for it to complete and reload Connections.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=429,
+            active_nav='connections',
+        )
+    try:
+        result = await discover_ha_entities()
+        global _LAST_HA_DISCOVERY, _LAST_HA_DISCOVERY_STATUS
+        _LAST_HA_DISCOVERY_STATUS = {
+            'ok': result['ok'],
+            'status': result['status'],
+            'status_label': result['status_label'],
+            'message': result['message'],
+            'config_fingerprint': result['config_fingerprint'],
+        }
+        if result['ok']:
+            _LAST_HA_DISCOVERY = result
+    finally:
+        _HA_TEST_GUARD.release()
+    return RedirectResponse('/connections', status_code=303)
+
+
+@app.post('/connections/config/save')
+async def connections_config_save(request: Request):
+    form = await request.form()
+    csrf(str(form.get('token', '')))
+
+    cfg = inspect_ha_config()
+    if not cfg['configured'] or not cfg['ws_endpoint']:
+        return page(
+            'Configuration rejected',
+            '<h1>Configuration rejected</h1>'
+            '<p>Home Assistant connection configuration must be valid before saving sensor selections.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=400,
+            active_nav='connections',
+        )
+
+    discovery = _LAST_HA_DISCOVERY
+    if discovery is None or not discovery.get('ok') or discovery.get('config_fingerprint') != cfg['config_fingerprint']:
+        return page(
+            'Discovery required',
+            '<h1>Discovery snapshot required</h1>'
+            '<p>Run sensor discovery for the current Home Assistant configuration before saving selections.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=400,
+            active_nav='connections',
+        )
+
+    raw_sensors = [str(v).strip() for v in form.getlist('sensors') if str(v).strip()]
+    if len(raw_sensors) != len(set(raw_sensors)):
+        return page(
+            'Invalid sensor selection',
+            '<h1>Invalid sensor selection</h1>'
+            '<p>Duplicate movement-score entity IDs are not permitted.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=400,
+            active_nav='connections',
+        )
+    if len(raw_sensors) < MIN_SENSORS or len(raw_sensors) > MAX_SENSORS:
+        return page(
+            'Invalid sensor selection',
+            f'<h1>Invalid sensor selection</h1>'
+            f'<p>Select between {MIN_SENSORS} and {MAX_SENSORS} movement-score sensors (received {len(raw_sensors)}).</p>'
+            f'<p><a href="/connections">← Return to Connections</a></p>',
+            status=400,
+            active_nav='connections',
+        )
+
+    discovered_sensors = {s['entity_id'] for s in discovery['sensors']}
+    for eid in raw_sensors:
+        if not is_movement_score_entity(eid) or eid not in discovered_sensors:
+            return page(
+                'Invalid sensor selection',
+                f'<h1>Invalid sensor selection</h1>'
+                f'<p>Selected sensor <code>{esc(eid)}</code> is not an eligible sensor in the current discovery snapshot.</p>'
+                f'<p><a href="/connections">← Return to Connections</a></p>',
+                status=400,
+                active_nav='connections',
+            )
+
+    label_entity = str(form.get('label_entity', '')).strip()
+    discovered_helpers = {h['entity_id'] for h in discovery['helpers']}
+    if not label_entity or not is_training_location_entity(label_entity) or label_entity not in discovered_helpers:
+        return page(
+            'Invalid helper selection',
+            '<h1>Invalid training-location helper</h1>'
+            '<p>Select exactly one eligible <code>input_select.*csi_training_location</code> helper from the current discovery snapshot.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=400,
+            active_nav='connections',
+        )
+
+    sorted_sensors = sorted(raw_sensors)
+    now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    with closing(db()) as conn, conn:
+        existing = conn.execute('SELECT created_at FROM ha_sensor_config WHERE id = 1').fetchone()
+        created_at = existing['created_at'] if existing else now_str
+        conn.execute(
+            'INSERT INTO ha_sensor_config(id, schema_version, connection_identity, label_entity, sensor_entities_json, created_at, updated_at) '
+            'VALUES(1, ?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(id) DO UPDATE SET '
+            'schema_version=excluded.schema_version, '
+            'connection_identity=excluded.connection_identity, '
+            'label_entity=excluded.label_entity, '
+            'sensor_entities_json=excluded.sensor_entities_json, '
+            'updated_at=excluded.updated_at',
+            (1, cfg['ws_endpoint'], label_entity, json.dumps(sorted_sensors), created_at, now_str),
+        )
+    global _LAST_HA_CONFIG_NOTICE
+    _LAST_HA_CONFIG_NOTICE = f'Saved {len(sorted_sensors)} movement-score sensor(s) and helper {label_entity}.'
+    return RedirectResponse('/connections', status_code=303)
+
+
+@app.post('/connections/config/clear')
+def connections_config_clear(token: str = Form(...)):
+    csrf(token)
+    with closing(db()) as conn, conn:
+        conn.execute('DELETE FROM ha_sensor_config WHERE id = 1')
+    global _LAST_HA_CONFIG_NOTICE
+    _LAST_HA_CONFIG_NOTICE = 'Cleared saved Home Assistant sensor configuration. Imported experiments and sensor aliases were preserved.'
     return RedirectResponse('/connections', status_code=303)
 
 

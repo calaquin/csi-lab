@@ -36,14 +36,20 @@
 
 ## v0.3 — In Progress (`feature/v0.3-home-assistant`)
 
-### Phase 0.3A — Secure Home Assistant Connection Foundation
+### Phase 0.3A — Secure Home Assistant Connection Foundation (Real HA auth manually verified)
 - Independently testable Home Assistant WebSocket client (`home_assistant.py`) using pinned `websockets==17.4` (BSD-3-Clause, zero transitive dependencies) implementing only the documented `/api/websocket` authentication handshake (`auth_required` → `auth` → `auth_ok` / `auth_invalid` → clean close).
 - Operator-managed deployment configuration (`CSI_HA_URL`, `CSI_HA_TOKEN_FILE`, optional `CSI_HA_CA_FILE`, explicit private LAN opt-in `CSI_HA_ALLOW_INSECURE_LAN=1` strictly limited to literal RFC 1918 IPv4 and IPv6 ULA `fc00::/7` addresses, and dev-only `CSI_HA_ALLOW_INSECURE_LOOPBACK`) retaining HTTPS/WSS as preferred with mandatory TLS (`TLS 1.2+`, hostname verification), URL sanitization (no embedded credentials, queries, fragments, or unexpected paths), disabled HTTP redirects and proxy env vars, and server-side token file protection with zero SQLite/HTML/log exposure.
 - Responsive `/connections` workspace and `Connections` top-level navigation entry displaying integration configuration, sanitized server address, token-file status, transport security policy, TLS verification outcome, last explicit test timestamp/version/diagnostics, a persistent plaintext interception warning when unencrypted transport is configured, and a CSRF-protected `Test connection` button with single-flight concurrency limiting and zero automatic background or startup connections.
 - Optional Compose override example (`compose.home-assistant.example.yaml`) preserving the offline-only default deployment and hardened container constraints.
+- **Remaining Phase 0.3A manual regression checks**: Browser UI verification of negative diagnostic states (e.g., `auth_invalid`, TLS/CA failure, refused/timeout), token rotation/revocation against a live instance, and narrow-screen/dark-mode visual inspection alongside Phase 0.3B acceptance.
 
-### Phase 0.3B — Planned Sensor Discovery and Selection
-- Read-only discovery of eligible `sensor.*_movement_score` entities (1–16) and `input_select.*csi_training_location` helpers over an explicitly authenticated Home Assistant session, with operator/researcher selection controls and without live background recording, prediction, or Home Assistant state mutation.
+### Phase 0.3B — Home Assistant Sensor Discovery and Selection
+- Explicit, read-only `get_states` discovery in `home_assistant.py` reusing the Phase 0.3A authentication path, with separate 64 KiB auth and 8 MiB discovery frame limits, 50,000-entity inspection bounds, 128-sensor / 64-helper candidate limits, shared concurrency guard, and immediate discarding of unrelated household entities, numeric movement scores, and active location states.
+- Backward-compatible SQLite `ha_sensor_config` table persisting 1–16 sorted `sensor.*_movement_score` entity IDs, 1 `input_select.*csi_training_location` helper ID, non-secret normalized `connection_identity`, and timestamps across restarts without auto-selecting, auto-saving, or silently reusing selections across endpoint changes.
+- Expanded `/connections` discovery & selection workspace with CSRF-protected `Discover sensors` / `Refresh discovery`, `Save sensor configuration`, and `Clear saved configuration` actions, priority naming (`sensor_aliases` > HA `friendly_name` > canonical `entity_id`), live `N / 16` and `Saved` / `Unsaved changes` state (`static/connections.js`), and explicit `Needs attention` warnings for missing/unavailable/invalid saved entities.
+
+### Phase 0.3C — Planned Experimental Recording
+- Explicitly initiated and stopped recording sessions against the saved Home Assistant sensor and training-location helper configuration with participant consent controls, without always-on background tracking, automated inference, or prediction.
 
 ### Later v0.3 Milestones
 - Authenticated local access and explicit start/stop recording workflows with participant consent controls.

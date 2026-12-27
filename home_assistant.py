@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -48,8 +49,18 @@ HA_AUTH_TIMEOUT_SECONDS = 5.0
 HA_CLOSE_TIMEOUT_SECONDS = 2.0
 HA_TOTAL_TIMEOUT_SECONDS = 12.0
 HA_MAX_MESSAGE_BYTES = 65536
+HA_DISCOVERY_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+HA_DISCOVERY_TIMEOUT_SECONDS = 10.0
+HA_DISCOVERY_TOTAL_TIMEOUT_SECONDS = 20.0
+HA_DISCOVERY_MAX_TOTAL_ENTITIES = 50_000
+HA_DISCOVERY_MAX_CANDIDATE_SENSORS = 128
+HA_DISCOVERY_MAX_CANDIDATE_HELPERS = 64
+HA_DISCOVERY_MAX_HELPER_OPTIONS = 100
 HA_MAX_TOKEN_FILE_BYTES = 16384
 HA_MAX_VERSION_LENGTH = 64
+HA_MAX_ENTITY_ID_LENGTH = 255
+HA_MAX_FRIENDLY_NAME_LENGTH = 100
+HA_MAX_LABEL_LENGTH = 100
 
 STATUS_NOT_CONFIGURED = 'not_configured'
 STATUS_INVALID_URL = 'invalid_url'
@@ -62,6 +73,7 @@ STATUS_TLS_ERROR = 'tls_error'
 STATUS_PROTOCOL_ERROR = 'protocol_error'
 STATUS_AUTH_INVALID = 'auth_invalid'
 STATUS_AUTH_OK = 'auth_ok'
+STATUS_DISCOVERY_OK = 'discovery_ok'
 
 _STATUS_LABELS = {
     STATUS_NOT_CONFIGURED: 'Integration not configured',
@@ -75,6 +87,7 @@ _STATUS_LABELS = {
     STATUS_PROTOCOL_ERROR: 'Unexpected WebSocket or protocol response',
     STATUS_AUTH_INVALID: 'Authentication rejected',
     STATUS_AUTH_OK: 'Authentication succeeded (connection closed)',
+    STATUS_DISCOVERY_OK: 'Discovery completed (connection closed)',
 }
 
 _REDIRECT_STATUS_CODES = frozenset({300, 301, 302, 303, 307, 308})
@@ -135,6 +148,81 @@ def _sanitize_ha_version(raw: Any, secret: str | None = None) -> str | None:
     if not cleaned:
         return None
     return cleaned[:HA_MAX_VERSION_LENGTH]
+
+
+def _sanitize_display_text(raw: Any, max_len: int, secret: str | None = None) -> str | None:
+    """Strip control characters and bound untrusted upstream display strings."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = ''.join(ch if (ord(ch) >= 32 and ord(ch) != 127) else ' ' for ch in raw).strip()
+    cleaned = ' '.join(cleaned.split())
+    cleaned = sanitize_text(cleaned, secret)
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def is_valid_entity_id(entity_id: Any) -> bool:
+    """Return True when entity_id is a well-formed Home Assistant domain.object_id identifier."""
+    if not isinstance(entity_id, str):
+        return False
+    if not entity_id or entity_id != entity_id.strip() or len(entity_id) > HA_MAX_ENTITY_ID_LENGTH:
+        return False
+    if any(ord(c) <= 32 or ord(c) == 127 for c in entity_id):
+        return False
+    if '.' not in entity_id:
+        return False
+    domain, obj = entity_id.split('.', 1)
+    return bool(domain) and bool(obj) and '.' not in obj
+
+
+def is_movement_score_entity(entity_id: Any) -> bool:
+    """Return True when entity_id matches CSI Lab's eligible sensor.*_movement_score convention."""
+    return (
+        is_valid_entity_id(entity_id)
+        and entity_id.startswith('sensor.')
+        and entity_id.endswith('_movement_score')
+    )
+
+
+def is_training_location_entity(entity_id: Any) -> bool:
+    """Return True when entity_id matches CSI Lab's eligible input_select.*csi_training_location convention."""
+    return (
+        is_valid_entity_id(entity_id)
+        and entity_id.startswith('input_select.')
+        and entity_id.endswith('csi_training_location')
+    )
+
+
+def parse_movement_score_state(state: Any) -> tuple[str, bool]:
+    """Classify a movement-score entity state without retaining the numeric score value."""
+    if not isinstance(state, str):
+        return 'invalid_state', False
+    text = state.strip()
+    folded = text.casefold()
+    if folded == 'unavailable':
+        return 'unavailable', False
+    if folded == 'unknown':
+        return 'unknown', False
+    try:
+        value = float(text)
+    except ValueError:
+        return 'invalid_state', False
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        return 'invalid_state', False
+    return 'available', True
+
+
+def classify_helper_availability(state: Any) -> str:
+    """Classify a training-location helper's availability without retaining the active label."""
+    if not isinstance(state, str):
+        return 'unknown'
+    folded = state.strip().casefold()
+    if folded == 'unavailable':
+        return 'unavailable'
+    if folded == 'unknown':
+        return 'unknown'
+    return 'available'
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -624,61 +712,26 @@ async def test_ha_connection(
         'ping_interval': None,
         'ping_timeout': None,
         'max_size': max_message_bytes,
+        'max_queue': 4,
         'logger': _HA_WS_LOGGER,
     }
     if ssl_ctx is not None:
         connect_kwargs['ssl'] = ssl_ctx
 
-    stage = 'connect'
+    stage = ['connect']
     try:
         async with asyncio.timeout(total_timeout):
             async with _NoRedirectConnect(ws_endpoint, **connect_kwargs) as ws:
-                stage = 'auth_required'
-                raw_greeting = await asyncio.wait_for(ws.recv(), timeout=auth_timeout)
-                if not isinstance(raw_greeting, str):
-                    raise _HAProtocolError(
-                        'Home Assistant WebSocket sent binary data instead of the expected JSON auth_required greeting.'
-                    )
-                try:
-                    greeting = json.loads(raw_greeting)
-                except json.JSONDecodeError as exc:
-                    raise _HAProtocolError(
-                        'Home Assistant WebSocket returned malformed JSON instead of auth_required.'
-                    ) from exc
-                if not isinstance(greeting, dict) or greeting.get('type') != 'auth_required':
-                    raise _HAProtocolError(
-                        'Unexpected initial WebSocket message from server (expected auth_required).'
-                    )
-
-                stage = 'auth_send'
-                auth_frame = json.dumps({'type': 'auth', 'access_token': token})
-                try:
-                    await asyncio.wait_for(ws.send(auth_frame), timeout=auth_timeout)
-                finally:
-                    del auth_frame
-
-                stage = 'auth_reply'
-                raw_reply = await asyncio.wait_for(ws.recv(), timeout=auth_timeout)
-                if not isinstance(raw_reply, str):
-                    raise _HAProtocolError(
-                        'Home Assistant WebSocket sent binary data instead of an authentication response.'
-                    )
-                try:
-                    reply = json.loads(raw_reply)
-                except json.JSONDecodeError as exc:
-                    raise _HAProtocolError(
-                        'Home Assistant WebSocket returned malformed JSON during authentication.'
-                    ) from exc
-                if not isinstance(reply, dict):
-                    raise _HAProtocolError(
-                        'Unexpected authentication response structure from Home Assistant WebSocket.'
-                    )
-
-                reply_type = reply.get('type')
-                if reply_type == 'auth_ok':
-                    ha_version = _sanitize_ha_version(reply.get('ha_version'), token)
-                    stage = 'close'
-                    await ws.close()
+                auth_outcome, ha_version = await _authenticate_ws(
+                    ws,
+                    token,
+                    auth_timeout=auth_timeout,
+                    auth_max_bytes=max_message_bytes,
+                    stage=stage,
+                )
+                stage[0] = 'close'
+                await ws.close()
+                if auth_outcome == 'auth_ok':
                     return _make_result(
                         ok=True,
                         status=STATUS_AUTH_OK,
@@ -688,82 +741,149 @@ async def test_ha_connection(
                         ha_version=ha_version,
                         secret=token,
                     )
-
-                if reply_type == 'auth_invalid':
-                    stage = 'close'
-                    await ws.close()
-                    return _make_result(
-                        ok=False,
-                        status=STATUS_AUTH_INVALID,
-                        message=(
-                            'Home Assistant rejected the access token (auth_invalid). '
-                            'Verify the token in CSI_HA_TOKEN_FILE is active and not revoked.'
-                        ),
-                        cfg=cfg,
-                        tested_at=tested_at,
-                        secret=token,
-                    )
-
-                raise _HAProtocolError(
-                    'Unexpected authentication response type from Home Assistant WebSocket API.'
+                return _make_result(
+                    ok=False,
+                    status=STATUS_AUTH_INVALID,
+                    message=(
+                        'Home Assistant rejected the access token (auth_invalid). '
+                        'Verify the token in CSI_HA_TOKEN_FILE is active and not revoked.'
+                    ),
+                    cfg=cfg,
+                    tested_at=tested_at,
+                    secret=token,
                 )
-    except ssl.SSLCertVerificationError:
-        return _make_result(
+    except Exception as exc:
+        return _map_ws_exception(
+            exc,
+            stage=stage[0],
+            cfg=cfg,
+            tested_at=tested_at,
+            token=token,
+        )
+    finally:
+        token = None
+
+
+async def _authenticate_ws(
+    ws: Any,
+    token: str,
+    *,
+    auth_timeout: float,
+    auth_max_bytes: int,
+    stage: list[str],
+) -> tuple[str, str | None]:
+    """Perform the Home Assistant WebSocket auth_required -> auth -> auth_ok/auth_invalid handshake."""
+    stage[0] = 'auth_required'
+    raw_greeting = await asyncio.wait_for(ws.recv(), timeout=auth_timeout)
+    if not isinstance(raw_greeting, str):
+        raise _HAProtocolError(
+            'Home Assistant WebSocket sent binary data instead of the expected JSON auth_required greeting.'
+        )
+    if len(raw_greeting.encode('utf-8')) > auth_max_bytes:
+        raise PayloadTooBig('Authentication greeting exceeded maximum frame size.')
+    try:
+        greeting = json.loads(raw_greeting)
+    except json.JSONDecodeError as exc:
+        raise _HAProtocolError(
+            'Home Assistant WebSocket returned malformed JSON instead of auth_required.'
+        ) from exc
+    if not isinstance(greeting, dict) or greeting.get('type') != 'auth_required':
+        raise _HAProtocolError(
+            'Unexpected initial WebSocket message from server (expected auth_required).'
+        )
+
+    stage[0] = 'auth_send'
+    auth_frame = json.dumps({'type': 'auth', 'access_token': token})
+    try:
+        await asyncio.wait_for(ws.send(auth_frame), timeout=auth_timeout)
+    finally:
+        del auth_frame
+
+    stage[0] = 'auth_reply'
+    raw_reply = await asyncio.wait_for(ws.recv(), timeout=auth_timeout)
+    if not isinstance(raw_reply, str):
+        raise _HAProtocolError(
+            'Home Assistant WebSocket sent binary data instead of an authentication response.'
+        )
+    if len(raw_reply.encode('utf-8')) > auth_max_bytes:
+        raise PayloadTooBig('Authentication reply exceeded maximum frame size.')
+    try:
+        reply = json.loads(raw_reply)
+    except json.JSONDecodeError as exc:
+        raise _HAProtocolError(
+            'Home Assistant WebSocket returned malformed JSON during authentication.'
+        ) from exc
+    if not isinstance(reply, dict):
+        raise _HAProtocolError(
+            'Unexpected authentication response structure from Home Assistant WebSocket.'
+        )
+
+    reply_type = reply.get('type')
+    if reply_type == 'auth_ok':
+        return 'auth_ok', _sanitize_ha_version(reply.get('ha_version'), token)
+    if reply_type == 'auth_invalid':
+        return 'auth_invalid', None
+    raise _HAProtocolError(
+        'Unexpected authentication response type from Home Assistant WebSocket API.'
+    )
+
+
+def _map_ws_exception(
+    exc: Exception,
+    *,
+    stage: str,
+    cfg: dict[str, Any],
+    tested_at: str,
+    token: str | None,
+    is_discovery: bool = False,
+) -> dict[str, Any]:
+    """Map socket, TLS, timeout, and protocol exceptions to sanitized diagnostic results."""
+    extra_discovery: dict[str, Any] = {}
+    if is_discovery:
+        extra_discovery = {
+            'discovered_at': tested_at,
+            'total_entities_inspected': 0,
+            'sensors': [],
+            'helpers': [],
+        }
+
+    def _fail(status: str, message: str) -> dict[str, Any]:
+        res = _make_result(
             ok=False,
-            status=STATUS_TLS_ERROR,
-            message=(
-                'TLS certificate or hostname verification failed. Verify the server certificate matches '
-                'the configured host and set CSI_HA_CA_FILE if using a private CA.'
-            ),
+            status=status,
+            message=message,
             cfg=cfg,
             tested_at=tested_at,
             secret=token,
         )
-    except ssl.SSLError:
-        return _make_result(
-            ok=False,
-            status=STATUS_TLS_ERROR,
-            message='TLS handshake failed while connecting to the Home Assistant endpoint.',
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
+        res.update(extra_discovery)
+        return res
+
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return _fail(
+            STATUS_TLS_ERROR,
+            'TLS certificate or hostname verification failed. Verify the server certificate matches '
+            'the configured host and set CSI_HA_CA_FILE if using a private CA.',
         )
-    except socket.gaierror:
-        return _make_result(
-            ok=False,
-            status=STATUS_DNS_ERROR,
-            message='DNS resolution failed for the configured Home Assistant hostname.',
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
-        )
-    except ConnectionRefusedError:
-        return _make_result(
-            ok=False,
-            status=STATUS_CONNECTION_REFUSED,
-            message='Connection refused by the configured Home Assistant host and port.',
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
-        )
-    except (TimeoutError, asyncio.TimeoutError):
+    if isinstance(exc, ssl.SSLError):
+        return _fail(STATUS_TLS_ERROR, 'TLS handshake failed while connecting to the Home Assistant endpoint.')
+    if isinstance(exc, socket.gaierror):
+        return _fail(STATUS_DNS_ERROR, 'DNS resolution failed for the configured Home Assistant hostname.')
+    if isinstance(exc, ConnectionRefusedError):
+        return _fail(STATUS_CONNECTION_REFUSED, 'Connection refused by the configured Home Assistant host and port.')
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         if stage == 'connect':
             msg = 'Timed out establishing a TCP/WebSocket connection to Home Assistant.'
         elif stage in {'auth_required', 'auth_send', 'auth_reply'}:
             msg = 'Timed out waiting for the Home Assistant WebSocket authentication handshake.'
+        elif stage in {'discovery_send', 'discovery_reply'}:
+            msg = 'Timed out waiting for Home Assistant get_states discovery response.'
         elif stage == 'close':
             msg = 'Timed out closing the Home Assistant WebSocket connection.'
         else:
-            msg = 'Home Assistant connection test exceeded the allowed time budget.'
-        return _make_result(
-            ok=False,
-            status=STATUS_TIMEOUT,
-            message=msg,
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
-        )
-    except InvalidStatus as exc:
+            msg = 'Home Assistant operation exceeded the allowed time budget.'
+        return _fail(STATUS_TIMEOUT, msg)
+    if isinstance(exc, InvalidStatus):
         code = getattr(getattr(exc, 'response', None), 'status_code', None)
         if code in _REDIRECT_STATUS_CODES:
             msg = (
@@ -772,58 +892,341 @@ async def test_ha_connection(
             )
         else:
             msg = 'Server returned an unexpected HTTP status during the WebSocket upgrade handshake.'
-        return _make_result(
-            ok=False,
-            status=STATUS_PROTOCOL_ERROR,
-            message=msg,
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
+        return _fail(STATUS_PROTOCOL_ERROR, msg)
+    if isinstance(exc, PayloadTooBig) or (
+        isinstance(exc, ConnectionClosed)
+        and (
+            isinstance(exc.__cause__, PayloadTooBig)
+            or (getattr(exc, 'sent', None) is not None and exc.sent.code == 1009)
         )
-    except PayloadTooBig:
-        return _make_result(
-            ok=False,
-            status=STATUS_PROTOCOL_ERROR,
-            message='Home Assistant WebSocket message exceeded the maximum allowed frame size.',
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
+    ):
+        return _fail(
+            STATUS_PROTOCOL_ERROR,
+            'Home Assistant WebSocket message exceeded the maximum allowed frame size.',
         )
-    except _HAProtocolError as exc:
-        return _make_result(
-            ok=False,
-            status=STATUS_PROTOCOL_ERROR,
-            message=str(exc),
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
+    if isinstance(exc, _HAProtocolError):
+        return _fail(STATUS_PROTOCOL_ERROR, str(exc))
+    if isinstance(exc, (InvalidHandshake, ConnectionClosed, WebSocketException)):
+        return _fail(
+            STATUS_PROTOCOL_ERROR,
+            'Unexpected WebSocket handshake failure or premature connection closure.',
         )
-    except (InvalidHandshake, ConnectionClosed, WebSocketException):
-        return _make_result(
-            ok=False,
-            status=STATUS_PROTOCOL_ERROR,
-            message='Unexpected WebSocket handshake failure or premature connection closure.',
-            cfg=cfg,
-            tested_at=tested_at,
-            secret=token,
-        )
-    except OSError as exc:
+    if isinstance(exc, OSError):
         if exc.errno == errno.ECONNREFUSED:
-            status = STATUS_CONNECTION_REFUSED
-            msg = 'Connection refused by the configured Home Assistant host and port.'
-        elif exc.errno in {errno.ETIMEDOUT}:
-            status = STATUS_TIMEOUT
-            msg = 'Timed out connecting to the configured Home Assistant host.'
+            return _fail(STATUS_CONNECTION_REFUSED, 'Connection refused by the configured Home Assistant host and port.')
+        if exc.errno == errno.ETIMEDOUT:
+            return _fail(STATUS_TIMEOUT, 'Timed out connecting to the configured Home Assistant host.')
+        return _fail(STATUS_CONNECTION_REFUSED, 'Unable to reach the configured Home Assistant host and port.')
+    return _fail(STATUS_PROTOCOL_ERROR, 'Unexpected error while communicating with Home Assistant.')
+
+
+def _filter_discovery_states(
+    raw_states: list[Any],
+    *,
+    secret: str | None = None,
+    max_total_entities: int = HA_DISCOVERY_MAX_TOTAL_ENTITIES,
+    max_sensors: int = HA_DISCOVERY_MAX_CANDIDATE_SENSORS,
+    max_helpers: int = HA_DISCOVERY_MAX_CANDIDATE_HELPERS,
+    max_helper_options: int = HA_DISCOVERY_MAX_HELPER_OPTIONS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Filter get_states payload into minimized sensor and helper candidate metadata."""
+    total_count = len(raw_states)
+    if total_count > max_total_entities:
+        raise _HAProtocolError(
+            f'Home Assistant returned {total_count:,} entities, exceeding the '
+            f'{max_total_entities:,}-entity safety limit.'
+        )
+
+    seen_entities: set[str] = set()
+    sensors: list[dict[str, Any]] = []
+    helpers: list[dict[str, Any]] = []
+
+    for item in raw_states:
+        if not isinstance(item, dict):
+            raise _HAProtocolError('Home Assistant state snapshot contained a non-object entity entry.')
+        entity_id = item.get('entity_id')
+        if not is_valid_entity_id(entity_id):
+            continue
+        if entity_id in seen_entities:
+            raise _HAProtocolError('Home Assistant state snapshot contained duplicate entity IDs.')
+        seen_entities.add(entity_id)
+
+        is_sensor = is_movement_score_entity(entity_id)
+        is_helper = is_training_location_entity(entity_id)
+        if not (is_sensor or is_helper):
+            continue
+
+        attrs = item.get('attributes')
+        if not isinstance(attrs, dict):
+            attrs = {}
+        friendly_name = _sanitize_display_text(
+            attrs.get('friendly_name'),
+            HA_MAX_FRIENDLY_NAME_LENGTH,
+            secret,
+        )
+
+        if is_sensor:
+            if len(sensors) >= max_sensors:
+                raise _HAProtocolError(
+                    f'Found more than {max_sensors} eligible movement-score sensors; '
+                    'CSI Lab refuses to silently truncate discovery results.'
+                )
+            availability, valid_score = parse_movement_score_state(item.get('state'))
+            sensors.append({
+                'entity_id': entity_id,
+                'friendly_name': friendly_name,
+                'availability': availability,
+                'valid_score': valid_score,
+            })
         else:
-            status = STATUS_CONNECTION_REFUSED
-            msg = 'Unable to reach the configured Home Assistant host and port.'
-        return _make_result(
+            if len(helpers) >= max_helpers:
+                raise _HAProtocolError(
+                    f'Found more than {max_helpers} eligible training-location helpers; '
+                    'CSI Lab refuses to silently truncate discovery results.'
+                )
+            availability = classify_helper_availability(item.get('state'))
+            raw_options = attrs.get('options')
+            options: list[str] = []
+            options_issue: str | None = None
+            if isinstance(raw_options, list):
+                if len(raw_options) > max_helper_options:
+                    options_issue = f'Helper defines {len(raw_options)} options (limit {max_helper_options}).'
+                else:
+                    seen_opts: set[str] = set()
+                    invalid_opts = 0
+                    for opt in raw_options:
+                        if not isinstance(opt, str):
+                            invalid_opts += 1
+                            continue
+                        cleaned_opt = _sanitize_display_text(opt, HA_MAX_LABEL_LENGTH + 1, secret)
+                        if not cleaned_opt or len(cleaned_opt) > HA_MAX_LABEL_LENGTH:
+                            invalid_opts += 1
+                            continue
+                        if cleaned_opt not in seen_opts:
+                            seen_opts.add(cleaned_opt)
+                            options.append(cleaned_opt)
+                    if invalid_opts:
+                        options_issue = f'Excluded {invalid_opts} empty or overlong (>100 char) helper option(s).'
+            elif raw_options is not None:
+                options_issue = 'Helper options attribute has an unexpected format.'
+
+            helpers.append({
+                'entity_id': entity_id,
+                'friendly_name': friendly_name,
+                'availability': availability,
+                'options': options,
+                'options_issue': options_issue,
+            })
+
+    sensors.sort(key=lambda s: s['entity_id'])
+    helpers.sort(key=lambda h: h['entity_id'])
+    return sensors, helpers, total_count
+
+
+async def discover_ha_entities(
+    url: str | None = None,
+    token_file: str | None = None,
+    ca_file: str | None = None,
+    allow_insecure_loopback: bool | None = None,
+    allow_insecure_lan: bool | None = None,
+    *,
+    connect_timeout: float = HA_CONNECT_TIMEOUT_SECONDS,
+    auth_timeout: float = HA_AUTH_TIMEOUT_SECONDS,
+    discovery_timeout: float = HA_DISCOVERY_TIMEOUT_SECONDS,
+    close_timeout: float = HA_CLOSE_TIMEOUT_SECONDS,
+    total_timeout: float = HA_DISCOVERY_TOTAL_TIMEOUT_SECONDS,
+    auth_max_message_bytes: int = HA_MAX_MESSAGE_BYTES,
+    discovery_max_message_bytes: int = HA_DISCOVERY_MAX_MESSAGE_BYTES,
+    max_total_entities: int = HA_DISCOVERY_MAX_TOTAL_ENTITIES,
+    max_sensors: int = HA_DISCOVERY_MAX_CANDIDATE_SENSORS,
+    max_helpers: int = HA_DISCOVERY_MAX_CANDIDATE_HELPERS,
+) -> dict[str, Any]:
+    """Authenticate and fetch a bounded read-only get_states snapshot filtered to eligible CSI Lab entities."""
+    discovered_at = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    cfg = inspect_ha_config(
+        url=url,
+        token_file=token_file,
+        ca_file=ca_file,
+        allow_insecure_loopback=allow_insecure_loopback,
+        allow_insecure_lan=allow_insecure_lan,
+    )
+    if not cfg['configured']:
+        res = _make_result(
             ok=False,
-            status=status,
-            message=msg,
+            status=cfg['error_code'] or STATUS_NOT_CONFIGURED,
+            message=cfg['error_message'] or 'Home Assistant integration is not configured.',
             cfg=cfg,
-            tested_at=tested_at,
+            tested_at=discovered_at,
+        )
+        res.update({
+            'discovered_at': discovered_at,
+            'total_entities_inspected': 0,
+            'sensors': [],
+            'helpers': [],
+        })
+        return res
+
+    raw_token_file = (os.getenv(ENV_HA_TOKEN_FILE, '') if token_file is None else token_file).strip()
+    raw_ca_file = (os.getenv(ENV_HA_CA_FILE, '') if ca_file is None else ca_file).strip()
+    ws_endpoint = cfg['ws_endpoint']
+
+    token: str | None = None
+    try:
+        token = read_ha_token(raw_token_file)
+        ssl_ctx = build_ha_ssl_context(ws_endpoint, raw_ca_file)
+    except HAConfigError as exc:
+        res = _make_result(
+            ok=False,
+            status=exc.code,
+            message=exc.message,
+            cfg=cfg,
+            tested_at=discovered_at,
             secret=token,
+        )
+        res.update({
+            'discovered_at': discovered_at,
+            'total_entities_inspected': 0,
+            'sensors': [],
+            'helpers': [],
+        })
+        return res
+
+    connect_kwargs: dict[str, Any] = {
+        'proxy': None,
+        'compression': None,
+        'open_timeout': connect_timeout,
+        'close_timeout': close_timeout,
+        'ping_interval': None,
+        'ping_timeout': None,
+        'max_size': auth_max_message_bytes,
+        'max_queue': 4,
+        'logger': _HA_WS_LOGGER,
+    }
+    if ssl_ctx is not None:
+        connect_kwargs['ssl'] = ssl_ctx
+
+    stage = ['connect']
+    request_id = 1
+    try:
+        async with asyncio.timeout(total_timeout):
+            async with _NoRedirectConnect(ws_endpoint, **connect_kwargs) as ws:
+                auth_outcome, ha_version = await _authenticate_ws(
+                    ws,
+                    token,
+                    auth_timeout=auth_timeout,
+                    auth_max_bytes=auth_max_message_bytes,
+                    stage=stage,
+                )
+                if auth_outcome == 'auth_invalid':
+                    stage[0] = 'close'
+                    await ws.close()
+                    res = _make_result(
+                        ok=False,
+                        status=STATUS_AUTH_INVALID,
+                        message=(
+                            'Home Assistant rejected the access token (auth_invalid). '
+                            'Verify the token in CSI_HA_TOKEN_FILE is active and not revoked.'
+                        ),
+                        cfg=cfg,
+                        tested_at=discovered_at,
+                        secret=token,
+                    )
+                    res.update({
+                        'discovered_at': discovered_at,
+                        'total_entities_inspected': 0,
+                        'sensors': [],
+                        'helpers': [],
+                    })
+                    return res
+
+                # Authentication succeeded: widen frame ceiling only for the bounded get_states snapshot.
+                ws.protocol.max_message_size = discovery_max_message_bytes
+                ws.protocol.max_fragment_size = discovery_max_message_bytes
+
+                stage[0] = 'discovery_send'
+                await asyncio.wait_for(
+                    ws.send(json.dumps({'id': request_id, 'type': 'get_states'})),
+                    timeout=discovery_timeout,
+                )
+
+                stage[0] = 'discovery_reply'
+                raw_snapshot = await asyncio.wait_for(ws.recv(), timeout=discovery_timeout)
+                if not isinstance(raw_snapshot, str):
+                    raise _HAProtocolError(
+                        'Home Assistant WebSocket sent binary data instead of the expected JSON get_states result.'
+                    )
+                try:
+                    payload = json.loads(raw_snapshot)
+                except json.JSONDecodeError as exc:
+                    raise _HAProtocolError(
+                        'Home Assistant WebSocket returned malformed JSON for get_states.'
+                    ) from exc
+                finally:
+                    del raw_snapshot
+
+                try:
+                    if not isinstance(payload, dict):
+                        raise _HAProtocolError('Unexpected get_states response structure from Home Assistant.')
+                    resp_id = payload.get('id')
+                    if isinstance(resp_id, bool) or resp_id != request_id:
+                        raise _HAProtocolError(
+                            'Mismatched command ID in Home Assistant discovery response.'
+                        )
+                    if payload.get('type') != 'result':
+                        raise _HAProtocolError(
+                            'Unexpected message type in Home Assistant discovery response (expected result).'
+                        )
+                    if payload.get('success') is not True:
+                        raise _HAProtocolError(
+                            'Home Assistant returned an unsuccessful result for get_states.'
+                        )
+                    raw_states = payload.get('result')
+                    if not isinstance(raw_states, list):
+                        raise _HAProtocolError(
+                            'Home Assistant get_states result was not a list of entity states.'
+                        )
+                    sensors, helpers, total_inspected = _filter_discovery_states(
+                        raw_states,
+                        secret=token,
+                        max_total_entities=max_total_entities,
+                        max_sensors=max_sensors,
+                        max_helpers=max_helpers,
+                    )
+                finally:
+                    del payload
+
+                stage[0] = 'close'
+                await ws.close()
+
+                res = _make_result(
+                    ok=True,
+                    status=STATUS_DISCOVERY_OK,
+                    message=(
+                        f'Discovered {len(sensors)} eligible movement-score sensor(s) and '
+                        f'{len(helpers)} training-location helper(s) from {total_inspected:,} entity state(s), '
+                        'and closed the connection cleanly.'
+                    ),
+                    cfg=cfg,
+                    tested_at=discovered_at,
+                    ha_version=ha_version,
+                    secret=token,
+                )
+                res.update({
+                    'discovered_at': discovered_at,
+                    'connection_identity': ws_endpoint,
+                    'total_entities_inspected': total_inspected,
+                    'sensors': sensors,
+                    'helpers': helpers,
+                })
+                return res
+    except Exception as exc:
+        return _map_ws_exception(
+            exc,
+            stage=stage[0],
+            cfg=cfg,
+            tested_at=discovered_at,
+            token=token,
+            is_discovery=True,
         )
     finally:
         token = None

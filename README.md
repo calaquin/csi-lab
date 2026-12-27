@@ -19,9 +19,9 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 - **Cross-experiment comparison** (`/compare`): Compares 2–5 imported experiments offline, matching sensors strictly by canonical `entity_id` (requiring identical canonical sensor sets; partial sensor-set overlap is out of scope), keeping recording-level summaries separate without pooling raw events, and reporting repeatability diagnostics (single- vs. multi-recording locations, configuration differences, overlapping time ranges, duration/visit variation, missing sensor observations, and short/unfinished visits) without certifying independence or assigning composite scores.
 - **Optional sensor aliases**: Local aliases are stored globally by canonical `entity_id` in SQLite (`sensor_aliases`) and persist independently across experiments with different sensor counts or when individual experiments are deleted; clear an alias and save to revert to `Node 1`–`Node N`.
 
-## Home Assistant connection foundation (Phase 0.3A)
+## Home Assistant integration (Phases 0.3A & 0.3B)
 
-On `feature/v0.3-home-assistant`, CSI Lab adds an operator-managed Home Assistant WebSocket connection and authentication verification foundation (`home_assistant.py` and `/connections`). **This phase establishes connectivity verification only**: it does not subscribe to events, discover sensors, read entity states, modify Home Assistant state, or record measurements.
+On `feature/v0.3-home-assistant`, CSI Lab provides an operator-managed Home Assistant WebSocket connection foundation (`home_assistant.py` and `/connections`) and explicit, read-only sensor discovery and experimental configuration selection. **These phases do not collect experimental recordings**: CSI Lab does not subscribe to events, poll states, modify Home Assistant state, or record time-series measurements.
 
 ### Configuration variables
 
@@ -75,10 +75,30 @@ Tokens are never stored in SQLite, browser storage, cookies, URLs, HTML, Docker 
   - *TLS verification failed*: Ensure the server certificate SAN matches the configured hostname/IP and set `CSI_HA_CA_FILE` if using a private CA.
   - *Authentication rejected*: Confirm the token in `CSI_HA_TOKEN_FILE` has not been revoked or truncated.
 
-### Architectural decisions (Phase 0.3A)
+### Explicit sensor discovery and experimental selection (Phase 0.3B)
+
+- **On-demand `get_states` discovery**: Clicking **Discover sensors** (or **Refresh discovery**) on `/connections` sends a CSRF-protected `POST /connections/discover` request using the same single-flight concurrency guard as **Test connection**. CSI Lab opens one WebSocket connection, completes the 64 KiB-bounded `auth` handshake, sends a single `{"id": 1, "type": "get_states"}` command, filters eligible entities, and closes cleanly. Discovery never runs on startup, page rendering, or connection testing.
+- **Eligible entity naming conventions** (matching CSV import rules):
+  - Movement-score sensors: `sensor.*_movement_score`
+  - Training-location helpers: `input_select.*csi_training_location`
+- **Discovery privacy & resource safeguards**:
+  - Unrelated household entities, numeric movement scores, and active helper location states are immediately discarded and never stored in SQLite, logs, HTML, or diagnostics.
+  - Authentication frames remain capped at **64 KiB** (`65,536` bytes), while the post-auth `get_states` response has a dedicated **8 MiB** (`8,388,608` bytes) ceiling, **50,000** inspected-entity ceiling, and **128** sensor / **64** helper candidate limits (rejecting oversized responses without silent truncation).
+  - Home Assistant `friendly_name` and helper `options` are treated as untrusted input, stripped of control characters, length-bounded (`100` chars), and HTML-escaped.
+- **Sensor & helper selection rules**:
+  - Select between **1 and 16** unique `sensor.*_movement_score` entities (never auto-selected or auto-saved on discovery) and **exactly 1** `input_select.*csi_training_location` helper.
+  - Sensors display in canonical `entity_id` order using priority naming: (1) existing CSI Lab alias in `sensor_aliases`, (2) Home Assistant `friendly_name`, (3) canonical `entity_id`, with the canonical `entity_id` always shown.
+- **Saved configuration behavior (`ha_sensor_config`)**:
+  - Validated server-side against the latest successful discovery snapshot for the active configuration and saved atomically in SQLite alongside a non-secret normalized `connection_identity` (`wss://...` or `ws://...` endpoint).
+  - Survives application/container restarts, is never silently reused if the configured Home Assistant endpoint changes, and preserves saved selections on failed discovery refreshes.
+  - Unavailable, unknown, invalid-score, or disappeared entities in a subsequent discovery refresh trigger a **Needs attention** warning without silently deleting the saved selection.
+  - **Clear saved configuration** (`POST /connections/config/clear`) removes only the saved HA sensor selection and keeps all imported experiments and global `sensor_aliases` intact.
+
+### Architectural decisions (Phases 0.3A & 0.3B)
 
 - **WebSocket library**: Pinned `websockets==17.4` (BSD-3-Clause, zero transitive dependencies, pure Python + optional wheels for Python 3.11/3.12) instead of implementing RFC 6455 manually.
 - **Operator-managed secret files**: Configuration uses server environment variables and read-only secret files rather than browser-editable destinations or SQLite token storage to prevent SSRF and credential persistence in the experiment database.
+- **Two-tier frame limits**: Enforcing `64 KiB` pre-auth and `8 MiB` post-auth (`get_states`) protects unauthenticated memory while supporting large Home Assistant households within the 256 MiB container budget.
 
 ## Docker / Portainer deployment
 
@@ -94,7 +114,7 @@ This prototype has no application authentication. **Do not publish its port to t
 Remaining analytical and functional limitations:
 - **Event-weighted state-change statistics**: Home Assistant exports record state changes rather than fixed-rate samples; metrics summarize recorded state-change events, not time-weighted integrals of a continuous signal.
 - **Experimental independence**: Non-overlapping timestamps or repeated visits within one export do not establish experimental independence; CSI Lab reports overlap warnings and coverage diagnostics without certifying independence.
-- **No live Home Assistant data collection**: Offline CSV imports remain the only data ingestion path; Phase 0.3A adds explicit WebSocket handshake testing only, with no sensor discovery, event subscriptions, or live measurement recording.
+- **No live Home Assistant data collection**: Offline CSV imports remain the only data ingestion path; Phases 0.3A and 0.3B add explicit WebSocket handshake testing and on-demand sensor/helper discovery & configuration only, with no event subscriptions or live measurement recording.
 - **No automated location inference**: Manual location labels are treated as experimental annotations; no classification, prediction, occupancy inference, or respiratory estimation is implemented.
 - **No real user data**: No personal recordings or device identifiers are included with the source.
 
@@ -115,7 +135,8 @@ Install `pytest` and `httpx` for development tests, then run `python -m pytest -
 - **v0.2 (`v0.2.0`)**: Interactive signal timeline, descriptive signal analysis, tabbed experiment workspace, cross-experiment comparison, and variable sensor count support (1–16 sensors).
 - **v0.3 (in progress on `feature/v0.3-home-assistant`)**:
   - **Phase 0.3A**: Secure operator-managed Home Assistant WebSocket authentication foundation (`/connections`, `home_assistant.py`) without state retrieval or recording.
-  - **Phase 0.3B (planned)**: Read-only Home Assistant entity discovery and explicit selection of `sensor.*_movement_score` and `input_select.*csi_training_location` entities.
-  - **Subsequent v0.3 work**: Authenticated local access, explicitly initiated and stopped recording sessions, participant consent controls, and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
+  - **Phase 0.3B**: Explicit read-only Home Assistant entity discovery (`get_states`) and persistent selection of 1–16 `sensor.*_movement_score` entities and 1 `input_select.*csi_training_location` helper (`ha_sensor_config`).
+  - **Phase 0.3C (planned)**: Explicitly initiated and stopped experimental recording sessions using the saved Home Assistant sensor configuration and participant consent controls.
+  - **Subsequent v0.3 work**: Authenticated local access and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
 
 MIT license. See LICENSE.

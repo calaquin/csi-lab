@@ -121,18 +121,32 @@ def _create_test_ca_and_certs(cert_dir: Path) -> dict[str, Path]:
 class MockHAServer:
     """Synthetic Home Assistant WebSocket server running on an isolated background thread."""
 
-    def __init__(self, *, expected_token: str = 'synthetic-test-token-value', mode: str = 'auth_ok', ssl_context: ssl.SSLContext | None = None, redirect_target: str | None = None, ha_version: str = '2026.12.0', slow_delay: float = 0.35):
+    def __init__(
+        self,
+        *,
+        expected_token: str = 'synthetic-test-token-value',
+        mode: str = 'auth_ok',
+        ssl_context: ssl.SSLContext | None = None,
+        redirect_target: str | None = None,
+        ha_version: str = '2026.12.0',
+        slow_delay: float = 0.35,
+        states_payload: list[dict] | None = None,
+        discovery_mode: str = 'normal',
+    ):
         self.expected_token = expected_token
         self.mode = mode
         self.ssl_context = ssl_context
         self.redirect_target = redirect_target
         self.ha_version = ha_version
         self.slow_delay = slow_delay
+        self.states_payload = states_payload if states_payload is not None else []
+        self.discovery_mode = discovery_mode
 
         self.port: int = 0
         self.connections: int = 0
         self.paths: list[str] = []
         self.received_messages: list[str] = []
+        self.commands_received: list[str] = []
         self.clean_closes: int = 0
         self.started_event = threading.Event()
         self.in_handler_event = threading.Event()
@@ -215,10 +229,79 @@ class MockHAServer:
             else:
                 await websocket.send(json.dumps({'type': 'auth_ok', 'ha_version': self.ha_version}))
 
-            # Wait for client to close cleanly; drain remaining frames until Closed
+            # Wait for client commands or clean closure
             try:
                 async for extra in websocket:
                     self.received_messages.append(extra)
+                    cmd = json.loads(extra)
+                    cmd_type = cmd.get('type')
+                    if isinstance(cmd_type, str):
+                        self.commands_received.append(cmd_type)
+                    if cmd_type == 'get_states':
+                        req_id = cmd.get('id')
+                        if self.discovery_mode == 'hold_until_released':
+                            self.in_handler_event.set()
+                            while not self.release_handler_event.is_set():
+                                await asyncio.sleep(0.02)
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': True,
+                                'result': self.states_payload,
+                            }))
+                        elif self.discovery_mode == 'slow_discovery':
+                            await asyncio.sleep(self.slow_delay)
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': True,
+                                'result': self.states_payload,
+                            }))
+                        elif self.discovery_mode == 'wrong_id':
+                            await websocket.send(json.dumps({
+                                'id': (req_id + 100) if isinstance(req_id, int) else 999,
+                                'type': 'result',
+                                'success': True,
+                                'result': self.states_payload,
+                            }))
+                        elif self.discovery_mode == 'wrong_type':
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'event',
+                                'event': {},
+                            }))
+                        elif self.discovery_mode == 'unsuccessful':
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': False,
+                                'error': {'code': 'unknown_error', 'message': f'Secret leak {self.expected_token}'},
+                            }))
+                        elif self.discovery_mode == 'malformed_json_discovery':
+                            await websocket.send('{not-valid-discovery-json')
+                        elif self.discovery_mode == 'binary_discovery':
+                            await websocket.send(b'\x00\x01\x02\x03')
+                        elif self.discovery_mode == 'non_list_result':
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': True,
+                                'result': {'not': 'a list'},
+                            }))
+                        elif self.discovery_mode == 'oversized_discovery':
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': True,
+                                'result': [{'entity_id': 'sensor.big_pad', 'state': 'A' * 9_000_000, 'attributes': {}}],
+                            }))
+                        else:
+                            await websocket.send(json.dumps({
+                                'id': req_id,
+                                'type': 'result',
+                                'success': True,
+                                'result': self.states_payload,
+                            }))
                 self.clean_closes += 1
             except ConnectionClosedOK:
                 self.clean_closes += 1
@@ -238,6 +321,7 @@ class MockHAServer:
                 0,
                 ssl=self.ssl_context,
                 compression=None,
+                max_size=16 * 1024 * 1024,
                 logger=mock_logger,
                 process_request=self._process_request,
             ) as server:
@@ -784,10 +868,11 @@ input_select.csi_training_location,Not Training,2026-12-23T12:00:10Z
     # Verify SQLite holds only the imported experiment and zero tokens or connection records
     with closing(sqlite3.connect(db_path)) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert tables == {'sessions', 'samples', 'labels', 'sensor_aliases'}
+        assert tables == {'sessions', 'samples', 'labels', 'sensor_aliases', 'ha_sensor_config'}
         assert conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM labels').fetchone()[0] == 2
+        assert conn.execute('SELECT COUNT(*) FROM ha_sensor_config').fetchone()[0] == 0
         dump = '\n'.join(conn.iterdump())
         assert 'offline-test-token' not in dump
 
@@ -889,3 +974,568 @@ def test_private_lan_opt_in_warning_and_tls_preservation(tmp_path, monkeypatch):
             assert res_redir['status'] == ha.STATUS_PROTOCOL_ERROR
             assert target_srv.connections == 0
 
+
+def _make_sample_states(sensor_count=3, helper_count=1, include_unrelated=True):
+    """Build a synthetic Home Assistant get_states payload."""
+    states = []
+    for idx in range(sensor_count, 0, -1):
+        states.append({
+            'entity_id': f'sensor.synth_{idx:02d}_movement_score',
+            'state': f'{(idx % 9 + 1) / 10:.2f}',
+            'attributes': {'friendly_name': f'Synth Node {idx:02d}'},
+        })
+    for h_idx in range(1, helper_count + 1):
+        eid = 'input_select.csi_training_location' if h_idx == 1 else f'input_select.alt_{h_idx}_csi_training_location'
+        states.append({
+            'entity_id': eid,
+            'state': 'Room A',
+            'attributes': {
+                'friendly_name': f'CSI Location Helper {h_idx}',
+                'options': ['Not Training', 'Room A', 'Room B'],
+            },
+        })
+    if include_unrelated:
+        states.extend([
+            {
+                'entity_id': 'person.synthetic_member',
+                'state': 'home',
+                'attributes': {'friendly_name': 'Private Household Person', 'latitude': 37.0, 'longitude': -122.0},
+            },
+            {
+                'entity_id': 'lock.front_entry',
+                'state': 'locked',
+                'attributes': {'friendly_name': 'Front Entry Lock', 'code_slot_1': '9999'},
+            },
+            {
+                'entity_id': 'sensor.living_room_temperature',
+                'state': '21.4',
+                'attributes': {'friendly_name': 'Living Room Temperature'},
+            },
+        ])
+    return states
+
+
+def test_discovery_success_filtering_and_minimization(tmp_path, monkeypatch, caplog):
+    token_file = _write_token_file(tmp_path, token='disc-secret-token-444')
+    caplog.set_level(logging.DEBUG)
+    states = [
+        {
+            'entity_id': 'sensor.z_valid_movement_score',
+            'state': '0.42',
+            'attributes': {'friendly_name': 'Z Valid Sensor', 'secret_leak': 'disc-secret-token-444'},
+        },
+        {
+            'entity_id': 'sensor.a_unavail_movement_score',
+            'state': 'unavailable',
+            'attributes': {'friendly_name': 'A Unavail Sensor'},
+        },
+        {
+            'entity_id': 'sensor.b_unknown_movement_score',
+            'state': 'unknown',
+            'attributes': {'friendly_name': 'B Unknown Sensor'},
+        },
+        {
+            'entity_id': 'sensor.c_bad_high_movement_score',
+            'state': '1.25',
+            'attributes': {'friendly_name': 'C Out of Range'},
+        },
+        {
+            'entity_id': 'sensor.d_bad_text_movement_score',
+            'state': 'not_a_number',
+            'attributes': {'friendly_name': 'D Text State'},
+        },
+        {
+            'entity_id': 'sensor.e_nan_movement_score',
+            'state': 'nan',
+            'attributes': {'friendly_name': 'E NaN State'},
+        },
+        {
+            'entity_id': 'input_select.csi_training_location',
+            'state': 'SecretActiveLocation',
+            'attributes': {'friendly_name': 'Training Helper', 'options': ['Not Training', 'Studio', 'Hall']},
+        },
+        {
+            'entity_id': 'person.household_resident',
+            'state': 'home',
+            'attributes': {'friendly_name': 'Unrelated Household Entity', 'gps_accuracy': 5},
+        },
+    ]
+
+    with MockHAServer(expected_token='disc-secret-token-444', states_payload=states, ha_version='2026.12.7') as srv:
+        res = asyncio.run(
+            ha.discover_ha_entities(
+                url=f'http://127.0.0.1:{srv.port}',
+                token_file=str(token_file),
+                allow_insecure_loopback=True,
+            )
+        )
+
+    assert res['ok'] is True
+    assert res['status'] == ha.STATUS_DISCOVERY_OK
+    assert res['ha_version'] == '2026.12.7'
+    assert res['total_entities_inspected'] == len(states)
+    assert srv.connections == 1
+    assert srv.commands_received == ['get_states']
+    assert srv.clean_closes == 1
+
+    # Deterministic entity_id ordering and minimal fields only (no numeric score or active helper state retained)
+    assert [s['entity_id'] for s in res['sensors']] == [
+        'sensor.a_unavail_movement_score',
+        'sensor.b_unknown_movement_score',
+        'sensor.c_bad_high_movement_score',
+        'sensor.d_bad_text_movement_score',
+        'sensor.e_nan_movement_score',
+        'sensor.z_valid_movement_score',
+    ]
+    by_id = {s['entity_id']: s for s in res['sensors']}
+    assert by_id['sensor.z_valid_movement_score'] == {
+        'entity_id': 'sensor.z_valid_movement_score',
+        'friendly_name': 'Z Valid Sensor',
+        'availability': 'available',
+        'valid_score': True,
+    }
+    assert by_id['sensor.a_unavail_movement_score']['availability'] == 'unavailable'
+    assert by_id['sensor.a_unavail_movement_score']['valid_score'] is False
+    assert by_id['sensor.b_unknown_movement_score']['availability'] == 'unknown'
+    assert by_id['sensor.c_bad_high_movement_score']['availability'] == 'invalid_state'
+    assert by_id['sensor.d_bad_text_movement_score']['availability'] == 'invalid_state'
+    assert by_id['sensor.e_nan_movement_score']['availability'] == 'invalid_state'
+
+    assert res['helpers'] == [{
+        'entity_id': 'input_select.csi_training_location',
+        'friendly_name': 'Training Helper',
+        'availability': 'available',
+        'options': ['Not Training', 'Studio', 'Hall'],
+        'options_issue': None,
+    }]
+
+    serialized = json.dumps(res)
+    assert '0.42' not in serialized
+    assert 'SecretActiveLocation' not in serialized
+    assert 'household_resident' not in serialized
+    assert 'Unrelated Household Entity' not in serialized
+    assert 'disc-secret-token-444' not in serialized
+    for rec in caplog.records:
+        assert 'disc-secret-token-444' not in rec.getMessage()
+
+
+@pytest.mark.parametrize('sensor_count,helper_count', [
+    (0, 1),
+    (1, 1),
+    (3, 1),
+    (6, 1),
+    (16, 1),
+    (20, 2),
+    (3, 0),
+])
+def test_discovery_counts_and_hostile_strings(tmp_path, monkeypatch, sensor_count, helper_count):
+    token_file = _write_token_file(tmp_path, token='count-secret-token')
+    states = _make_sample_states(sensor_count=sensor_count, helper_count=helper_count)
+    if sensor_count > 0:
+        states[0]['attributes']['friendly_name'] = '<script>alert(1)</script>\n\tNode'
+    if helper_count > 0:
+        states[-4]['attributes']['friendly_name'] = '"><img src=x onerror=alert(2)>'
+        states[-4]['attributes']['options'] = [
+            'Not Training',
+            '<b>Room</b>',
+            'X' * 150,  # exceeds 100-char label limit -> excluded with note
+        ]
+
+    with MockHAServer(expected_token='count-secret-token', states_payload=states) as srv:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        client = TestClient(app)
+        resp = client.post('/connections/discover', data={'token': CSRF}, follow_redirects=True)
+        assert resp.status_code == 200
+        assert f'<tr><th>Discovered eligible sensors</th><td>{sensor_count}</td></tr>' in resp.text
+        assert f'<tr><th>Discovered location helpers</th><td>{helper_count}</td></tr>' in resp.text
+        assert '<script>alert(1)</script>' not in resp.text
+        assert '<img src=x onerror=alert(2)>' not in resp.text
+        assert '<b>Room</b>' not in resp.text
+        if sensor_count > 0:
+            assert '&lt;script&gt;alert(1)&lt;/script&gt;' in resp.text
+        if helper_count > 0:
+            assert '&lt;b&gt;Room&lt;/b&gt;' in resp.text
+            assert 'Excluded 1 empty or overlong' in resp.text
+
+
+@pytest.mark.parametrize('disc_mode', [
+    'wrong_id',
+    'wrong_type',
+    'unsuccessful',
+    'malformed_json_discovery',
+    'binary_discovery',
+    'non_list_result',
+    'oversized_discovery',
+    'slow_discovery',
+])
+def test_discovery_protocol_errors_oversized_and_timeouts(tmp_path, disc_mode):
+    token_file = _write_token_file(tmp_path, token='proto-disc-token-999')
+    with MockHAServer(
+        expected_token='proto-disc-token-999',
+        discovery_mode=disc_mode,
+        slow_delay=0.35,
+        states_payload=_make_sample_states(1, 1),
+    ) as srv:
+        res = asyncio.run(
+            ha.discover_ha_entities(
+                url=f'http://127.0.0.1:{srv.port}',
+                token_file=str(token_file),
+                allow_insecure_loopback=True,
+                discovery_timeout=0.08 if disc_mode == 'slow_discovery' else 5.0,
+            )
+        )
+
+    assert res['ok'] is False
+    expected_status = ha.STATUS_TIMEOUT if disc_mode == 'slow_discovery' else ha.STATUS_PROTOCOL_ERROR
+    assert res['status'] == expected_status
+    if disc_mode == 'oversized_discovery':
+        assert 'exceeded the maximum allowed frame size' in res['message']
+    assert srv.connections == 1
+    assert 'proto-disc-token-999' not in json.dumps(res)
+
+
+def test_discovery_rejects_duplicate_entities_excessive_candidates_and_oversized_auth(tmp_path):
+    token_file = _write_token_file(tmp_path, token='dup-secret-token')
+
+    # 1. Duplicate entity_id inside get_states
+    dup_states = [
+        {'entity_id': 'sensor.a_movement_score', 'state': '0.1', 'attributes': {}},
+        {'entity_id': 'sensor.a_movement_score', 'state': '0.2', 'attributes': {}},
+    ]
+    with MockHAServer(expected_token='dup-secret-token', states_payload=dup_states) as srv:
+        r_dup = asyncio.run(
+            ha.discover_ha_entities(
+                url=f'http://127.0.0.1:{srv.port}',
+                token_file=str(token_file),
+                allow_insecure_loopback=True,
+            )
+        )
+    assert r_dup['ok'] is False
+    assert r_dup['status'] == ha.STATUS_PROTOCOL_ERROR
+
+    # 2. Candidate sensor count exceeding limit must reject rather than silently truncate
+    many_states = _make_sample_states(sensor_count=5, helper_count=1, include_unrelated=False)
+    with MockHAServer(expected_token='dup-secret-token', states_payload=many_states) as srv:
+        r_many = asyncio.run(
+            ha.discover_ha_entities(
+                url=f'http://127.0.0.1:{srv.port}',
+                token_file=str(token_file),
+                allow_insecure_loopback=True,
+                max_sensors=4,
+            )
+        )
+    assert r_many['ok'] is False
+    assert r_many['status'] == ha.STATUS_PROTOCOL_ERROR
+    assert 'silently truncate' in r_many['message'].lower()
+
+    # 3. Oversized auth greeting still rejected at 64 KiB even during discovery (8 MiB discovery cap)
+    with MockHAServer(expected_token='dup-secret-token', mode='oversized_greeting') as srv:
+        r_auth_big = asyncio.run(
+            ha.discover_ha_entities(
+                url=f'http://127.0.0.1:{srv.port}',
+                token_file=str(token_file),
+                allow_insecure_loopback=True,
+            )
+        )
+    assert r_auth_big['ok'] is False
+    assert r_auth_big['status'] == ha.STATUS_PROTOCOL_ERROR
+
+
+def test_shared_concurrency_guard_between_test_and_discovery(tmp_path, monkeypatch):
+    token_file = _write_token_file(tmp_path, token='shared-guard-token')
+
+    # Hold discovery in flight and verify concurrent /connections/test AND /connections/discover return 429
+    with MockHAServer(
+        expected_token='shared-guard-token',
+        discovery_mode='hold_until_released',
+        states_payload=_make_sample_states(2, 1),
+    ) as srv:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        c1 = TestClient(app)
+        c2 = TestClient(app)
+        c3 = TestClient(app)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_disc = pool.submit(c1.post, '/connections/discover', data={'token': CSRF}, follow_redirects=False)
+            assert srv.in_handler_event.wait(timeout=3.0), 'Discovery did not enter hold handler'
+            f_test = pool.submit(c2.post, '/connections/test', data={'token': CSRF}, follow_redirects=False)
+            f_disc2 = pool.submit(c3.post, '/connections/discover', data={'token': CSRF}, follow_redirects=False)
+            r_test = f_test.result(timeout=3.0)
+            r_disc2 = f_disc2.result(timeout=3.0)
+            srv.release_handler_event.set()
+            r_disc = f_disc.result(timeout=3.0)
+
+        assert r_disc.status_code == 303
+        assert r_test.status_code == 429
+        assert r_disc2.status_code == 429
+        assert srv.connections == 1
+
+
+def test_config_persistence_restart_aliases_and_clear(tmp_path, monkeypatch):
+    db_path = tmp_path / 'persist.sqlite3'
+    monkeypatch.setenv('CSI_DB', str(db_path))
+    token_file = _write_token_file(tmp_path, token='persist-secret-token')
+
+    client = TestClient(app)
+
+    # Import an offline experiment and set a global alias for sensor.synth_01_movement_score
+    csv_bytes = b'''entity_id,state,last_changed
+input_select.csi_training_location,Office,2026-12-23T12:00:00Z
+sensor.synth_01_movement_score,0.25,2026-12-23T12:00:01Z
+input_select.csi_training_location,Not Training,2026-12-23T12:00:10Z
+'''
+    imp = client.post(
+        '/import',
+        data={'name': 'Keep Me', 'consent': 'yes', 'token': CSRF},
+        files={'file': ('exp.csv', csv_bytes, 'text/csv')},
+        follow_redirects=False,
+    )
+    assert imp.status_code == 303
+    sid = imp.headers['location'].rsplit('/', 1)[-1]
+    alias_resp = client.post(
+        f'/sessions/{sid}/aliases',
+        data={'token': CSRF, 'entity_1': 'sensor.synth_01_movement_score', 'alias_1': 'North Wall Alias'},
+        follow_redirects=False,
+    )
+    assert alias_resp.status_code == 303
+
+    states = _make_sample_states(sensor_count=3, helper_count=1)
+    with MockHAServer(expected_token='persist-secret-token', states_payload=states) as srv:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        # 1. Rendering /connections never starts discovery automatically
+        assert srv.connections == 0
+        disc_resp = client.post('/connections/discover', data={'token': CSRF}, follow_redirects=True)
+        assert disc_resp.status_code == 200
+        assert srv.connections == 1
+        assert srv.commands_received == ['get_states']
+
+        # Newly discovered entities must NOT be auto-selected or auto-saved
+        assert 'Unsaved' in disc_resp.text
+        assert 'North Wall Alias' in disc_resp.text  # CSI Lab alias priority 1
+        assert 'Synth Node 02' in disc_resp.text     # HA friendly name priority 2
+        assert 'checked' not in disc_resp.text.split('id="ha-sensor-grid"')[1].split('id="ha-helper-select"')[0]
+
+        # 2. Save 2 sensors + 1 helper
+        save_resp = client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': ['sensor.synth_03_movement_score', 'sensor.synth_01_movement_score'],
+                'label_entity': 'input_select.csi_training_location',
+            },
+            follow_redirects=True,
+        )
+        assert save_resp.status_code == 200
+        assert 'Saved sensor configuration' in save_resp.text
+        assert 'Saved 2 movement-score sensor(s)' in save_resp.text
+
+        # 3. Simulate application restart by clearing in-memory state while keeping SQLite
+        reset_ha_test_state()
+        after_restart = client.get('/connections')
+        assert after_restart.status_code == 200
+        assert 'Saved sensor configuration' in after_restart.text
+        assert 'North Wall Alias' in after_restart.text
+        assert 'sensor.synth_01_movement_score' in after_restart.text
+        assert 'sensor.synth_03_movement_score' in after_restart.text
+        assert 'input_select.csi_training_location' in after_restart.text
+
+        # Verify DB stores normalized connection identity, sorted sensors, and zero tokens
+        with closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute('SELECT * FROM ha_sensor_config WHERE id = 1').fetchone()
+            assert row is not None
+            assert row['connection_identity'] if isinstance(row, sqlite3.Row) else row[2] == f'ws://127.0.0.1:{srv.port}/api/websocket'
+            assert json.loads(row[4]) == ['sensor.synth_01_movement_score', 'sensor.synth_03_movement_score']
+            assert conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 1  # No extra samples from discovery
+            assert 'persist-secret-token' not in '\n'.join(conn.iterdump())
+
+        # 4. Clear configuration preserves imported experiments and aliases
+        clr = client.post('/connections/config/clear', data={'token': CSRF}, follow_redirects=True)
+        assert clr.status_code == 200
+        assert 'Cleared saved Home Assistant sensor configuration' in clr.text
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM ha_sensor_config').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 1
+            assert conn.execute('SELECT alias FROM sensor_aliases WHERE entity=?', ('sensor.synth_01_movement_score',)).fetchone()[0] == 'North Wall Alias'
+
+
+def test_config_save_validation_rejections(tmp_path, monkeypatch):
+    token_file = _write_token_file(tmp_path, token='val-secret-token')
+    states = _make_sample_states(sensor_count=18, helper_count=1)
+    client = TestClient(app)
+
+    with MockHAServer(expected_token='val-secret-token', states_payload=states) as srv:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        # 1. Save before discovery -> 400
+        r_nodisc = client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': ['sensor.synth_01_movement_score'], 'label_entity': 'input_select.csi_training_location'},
+        )
+        assert r_nodisc.status_code == 400
+
+        # Run discovery (18 sensors discovered -> UI allows picking up to 16)
+        assert client.post('/connections/discover', data={'token': CSRF}, follow_redirects=False).status_code == 303
+
+        # 2. Zero sensors -> 400
+        r_zero = client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'label_entity': 'input_select.csi_training_location'},
+        )
+        assert r_zero.status_code == 400
+
+        # 3. Seventeen sensors -> 400
+        r_17 = client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': [f'sensor.synth_{i:02d}_movement_score' for i in range(1, 18)],
+                'label_entity': 'input_select.csi_training_location',
+            },
+        )
+        assert r_17.status_code == 400
+
+        # 4. Duplicate sensors -> 400
+        r_dup = client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': ['sensor.synth_01_movement_score', 'sensor.synth_01_movement_score'],
+                'label_entity': 'input_select.csi_training_location',
+            },
+        )
+        assert r_dup.status_code == 400
+
+        # 5. Fabricated or unrelated sensor -> 400
+        r_fab = client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': ['sensor.fabricated_movement_score'], 'label_entity': 'input_select.csi_training_location'},
+        )
+        assert r_fab.status_code == 400
+
+        r_unrel = client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': ['sensor.living_room_temperature'], 'label_entity': 'input_select.csi_training_location'},
+        )
+        assert r_unrel.status_code == 400
+
+        # 6. Fabricated or unrelated helper -> 400
+        r_bad_helper = client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': ['sensor.synth_01_movement_score'], 'label_entity': 'input_select.other_helper'},
+        )
+        assert r_bad_helper.status_code == 400
+
+        # 7. Saving 16 valid sensors succeeds
+        r_16 = client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': [f'sensor.synth_{i:02d}_movement_score' for i in range(1, 17)],
+                'label_entity': 'input_select.csi_training_location',
+            },
+            follow_redirects=False,
+        )
+        assert r_16.status_code == 303
+
+
+def test_missing_unavailable_failed_refresh_and_endpoint_change(tmp_path, monkeypatch):
+    token_file = _write_token_file(tmp_path, token='refresh-secret-token')
+    client = TestClient(app)
+
+    initial_states = _make_sample_states(sensor_count=2, helper_count=1)
+    with MockHAServer(expected_token='refresh-secret-token', states_payload=initial_states) as srv1:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv1.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        assert client.post('/connections/discover', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        assert client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': ['sensor.synth_01_movement_score', 'sensor.synth_02_movement_score'],
+                'label_entity': 'input_select.csi_training_location',
+            },
+            follow_redirects=False,
+        ).status_code == 303
+
+        # 1. Failed discovery refresh preserves saved configuration
+        srv1.discovery_mode = 'unsuccessful'
+        fail_page = client.post('/connections/discover', data={'token': CSRF}, follow_redirects=True)
+        assert fail_page.status_code == 200
+        assert 'Unexpected WebSocket or protocol response' in fail_page.text
+        assert 'Saved sensor configuration' in fail_page.text
+        assert 'sensor.synth_01_movement_score' in fail_page.text
+
+        # 2. Refresh where sensor_01 is unavailable, sensor_02 disappeared, and helper disappeared
+        srv1.discovery_mode = 'normal'
+        srv1.states_payload = [
+            {'entity_id': 'sensor.synth_01_movement_score', 'state': 'unavailable', 'attributes': {'friendly_name': 'Node 1'}},
+            {'entity_id': 'sensor.synth_03_movement_score', 'state': '0.5', 'attributes': {'friendly_name': 'Node 3'}},
+            {'entity_id': 'input_select.alt_2_csi_training_location', 'state': 'Room A', 'attributes': {'options': ['Room A']}},
+        ]
+        attn_page = client.post('/connections/discover', data={'token': CSRF}, follow_redirects=True)
+        assert attn_page.status_code == 200
+        assert 'Needs attention' in attn_page.text
+        assert 'Missing in latest discovery' in attn_page.text
+        assert 'sensor.synth_02_movement_score' in attn_page.text
+        assert 'input_select.csi_training_location' in attn_page.text
+
+        # Saving while missing saved entity is still included must be rejected
+        bad_save = client.post(
+            '/connections/config/save',
+            data={
+                'token': CSRF,
+                'sensors': ['sensor.synth_01_movement_score', 'sensor.synth_02_movement_score'],
+                'label_entity': 'input_select.csi_training_location',
+            },
+        )
+        assert bad_save.status_code == 400
+
+    # 3. Changing Home Assistant endpoint invalidates snapshot and flags different endpoint without reusing selection
+    with MockHAServer(expected_token='refresh-secret-token', states_payload=_make_sample_states(1, 1)) as srv2:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv2.port}')
+        mismatch_page = client.get('/connections')
+        assert mismatch_page.status_code == 200
+        assert 'Different endpoint' in mismatch_page.text
+        assert 'Not discovered yet' in mismatch_page.text
+
+        # Saving against invalidated snapshot must fail
+        assert client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': ['sensor.synth_01_movement_score'], 'label_entity': 'input_select.csi_training_location'},
+        ).status_code == 400
+
+
+def test_csrf_on_new_routes_and_no_auto_discovery(tmp_path, monkeypatch):
+    token_file = _write_token_file(tmp_path, token='csrf-secret-token')
+    with MockHAServer(expected_token='csrf-secret-token', states_payload=_make_sample_states(1, 1)) as srv:
+        monkeypatch.setenv(ha.ENV_HA_URL, f'http://127.0.0.1:{srv.port}')
+        monkeypatch.setenv(ha.ENV_HA_TOKEN_FILE, str(token_file))
+        monkeypatch.setenv(ha.ENV_HA_ALLOW_INSECURE_LOOPBACK, '1')
+
+        client = TestClient(app)
+        assert client.get('/').status_code == 200
+        assert client.get('/connections').status_code == 200
+        assert srv.connections == 0
+
+        # Connection test must never issue get_states
+        assert client.post('/connections/test', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        assert srv.commands_received == []
+
+        # CSRF enforced on all Phase 0.3B mutating endpoints
+        assert client.post('/connections/discover', data={'token': 'bad'}).status_code == 403
+        assert client.post('/connections/config/save', data={'token': 'bad', 'sensors': ['sensor.synth_01_movement_score'], 'label_entity': 'input_select.csi_training_location'}).status_code == 403
+        assert client.post('/connections/config/clear', data={'token': 'bad'}).status_code == 403
+        assert srv.commands_received == []
