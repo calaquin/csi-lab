@@ -587,6 +587,12 @@
     if (state.analysis) renderDistribution();
   });
 
+  document.addEventListener('csi:tabchange', function (e) {
+    if (e && e.detail && e.detail.tab === 'analysis' && state.analysis) {
+      renderDistribution();
+    }
+  });
+
   fetch('/sessions/' + encodeURIComponent(sessionId) + '/analysis')
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);

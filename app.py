@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -21,11 +21,14 @@ from analysis import (
     EXTENDED_GAP_SECONDS,
     INACTIVE,
     MAX_ALIAS_LENGTH,
+    MAX_COMPARE_SESSIONS,
+    MIN_COMPARE_SESSIONS,
     MIN_LOCATION_SAMPLES,
     MIN_PAIRED_BINS,
     MIN_REPEAT_VISITS,
     SHORT_VISIT_SECONDS,
     analyze_experiment,
+    compare_experiments,
 )
 
 MAX_BYTES = 5 * 1024 * 1024
@@ -39,7 +42,10 @@ CSS = '''
 .diag-list{display:grid;gap:10px;margin:12px 0}.diag-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}.diag-item.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.diag-item.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;border:1px solid var(--line);background:var(--panel);color:var(--ink);margin-right:6px}.badge.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.badge.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}
 .alias-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px}.alias-field label{margin:0 0 4px;font-size:13px}.alias-field input[type=text]{max-width:none}
 .visit-group{border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0;background:var(--bg)}.visit-group-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.visit-details{margin-top:8px}.visit-details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--accent)}
-@media(max-width:640px){.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}}
+.hdr-left{display:flex;flex-wrap:wrap;align-items:center;gap:18px}.top-nav{display:flex;flex-wrap:wrap;gap:6px}.top-nav a{font-size:14px;font-weight:600;padding:6px 11px;border-radius:8px;color:var(--ink);text-decoration:none;border:1px solid transparent}.top-nav a:hover{border-color:var(--line)}.top-nav a[aria-current="page"]{background:var(--soft);color:var(--accent);border-color:var(--accent)}
+.tablist{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--line);padding-bottom:10px;margin:18px 0 4px}.tablist button{margin-top:0;padding:8px 14px;font-size:14px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px}.tablist button[aria-selected="true"]{background:var(--accent);color:var(--bg);border-color:var(--accent)}.tablist button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.cmp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin:12px 0}.cmp-item{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);cursor:pointer;font-weight:400!important;margin:0!important}.cmp-item input{margin-top:3px;accent-color:var(--accent);flex:0 0 auto}.cmp-item-meta{display:flex;flex-direction:column;gap:2px;font-size:13px}.cmp-item-meta strong{font-size:14px}.section-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.section-hdr h2{margin:0}
+@media(max-width:640px){header{flex-direction:column;align-items:flex-start}.panel{padding:14px}.tl-btn{padding:8px 11px}.tl-keys{margin-left:0}.tablist button{padding:7px 11px;font-size:13px}}
 '''
 
 
@@ -47,8 +53,20 @@ def esc(x):
     return html.escape(str(x), quote=True)
 
 
-def page(title, body, status=200, scripts=''):
-    return HTMLResponse(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><a href="/">CSI Lab</a><span class="tag">v0.1.0 · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main>{scripts}</body></html>''', status_code=status)
+def page(title, body, status=200, scripts='', active_nav=''):
+    nav_links = [
+        ('experiments', '/', 'Experiments'),
+        ('compare', '/compare', 'Compare'),
+        ('about', '/about', 'About'),
+    ]
+    nav_html = ''.join(
+        f'<a href="{href}"{" aria-current=" + chr(34) + "page" + chr(34) if key == active_nav else ""}>{label}</a>'
+        for key, href, label in nav_links
+    )
+    return HTMLResponse(
+        f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><div class="hdr-left"><a href="/">CSI Lab</a><nav class="top-nav" aria-label="Main navigation">{nav_html}</nav></div><span class="tag">v0.1.0 · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main>{scripts}</body></html>''',
+        status_code=status,
+    )
 
 
 def timestamp(value):
@@ -161,10 +179,49 @@ def health():
 def home():
     with closing(db()) as conn:
         rows = conn.execute('SELECT s.*, (SELECT COUNT(*) FROM samples WHERE session_id=s.id) AS n, (SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l FROM sessions s ORDER BY id DESC').fetchall()
-    listing = ''.join(f'<tr><td><a href="/sessions/{r["id"]}">{esc(r["name"])}</a></td><td>{esc(r["imported"])}</td><td>{r["n"]:,}</td><td>{r["l"]:,}</td></tr>' for r in rows)
+    listing = ''.join(f'<tr><td><a href="/sessions/{r["id"]}">{esc(r["name"])}</a></td><td>{esc(r["imported"])}</td><td class="num">{r["n"]:,}</td><td class="num">{r["l"]:,}</td></tr>' for r in rows)
     if not listing:
         listing = '<tr><td colspan="4" class="muted">No experiments imported yet.</td></tr>'
-    return page('Experiments', f'''<h1>Wireless sensing experiments</h1><p class="muted">Review manually labeled Home Assistant recordings, check data quality, and prepare independent experiments for evaluation.</p><div class="metrics"><div class="metric"><span class="muted">Experiments</span><strong>{len(rows)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in rows):,}</strong></div><div class="metric"><span class="muted">Label records</span><strong>{sum(r['l'] for r in rows):,}</strong></div></div><section class="panel"><h2>Import an experiment</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="{CSRF}"><label for="name">Experiment name</label><input id="name" name="name" type="text" maxlength="100" required placeholder="Experiment 001"><label for="file">Home Assistant history CSV</label><input id="file" name="file" type="file" accept=".csv,text/csv" required><label class="check"><input type="checkbox" name="consent" value="yes" required> This recording contains only my own or explicitly consented experimental data.</label><button type="submit">Import experiment</button></form><p class="muted"><small>Use a separate export for each independent recording. Up to 5 MiB. No cloud processing.</small></p></section><section class="panel"><h2>Experiment library</h2><div class="scroll"><table><thead><tr><th>Experiment</th><th>Imported</th><th>Measurements</th><th>Labels</th></tr></thead><tbody>{listing}</tbody></table></div></section>''')
+    compare_cta = '<a href="/compare">Compare experiments →</a>' if len(rows) >= MIN_COMPARE_SESSIONS else ''
+    return page(
+        'Experiments',
+        f'''<h1>Wireless sensing experiments</h1><p class="muted">Review manually labeled Home Assistant recordings, check data quality, and compare independent experiments offline.</p><div class="metrics"><div class="metric"><span class="muted">Experiments</span><strong>{len(rows)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in rows):,}</strong></div><div class="metric"><span class="muted">Label records</span><strong>{sum(r['l'] for r in rows):,}</strong></div></div><section class="panel"><h2>Import an experiment</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="{CSRF}"><label for="name">Experiment name</label><input id="name" name="name" type="text" maxlength="100" required placeholder="Experiment 001"><label for="file">Home Assistant history CSV</label><input id="file" name="file" type="file" accept=".csv,text/csv" required><label class="check"><input type="checkbox" name="consent" value="yes" required> This recording contains only my own or explicitly consented experimental data.</label><button type="submit">Import experiment</button></form><p class="muted"><small>Use a separate export for each independent recording. Up to 5 MiB and 100,000 rows. No cloud processing.</small></p></section><section class="panel"><div class="section-hdr"><h2>Experiment library</h2>{compare_cta}</div><div class="scroll"><table><thead><tr><th>Experiment</th><th>Imported</th><th class="num">Measurements</th><th class="num">Labels</th></tr></thead><tbody>{listing}</tbody></table></div></section>''',
+        active_nav='experiments',
+    )
+
+
+@app.get('/about', response_class=HTMLResponse)
+def about():
+    return page(
+        'About',
+        f'''<h1>About CSI Lab</h1>
+<p class="muted">A local-first, consent-based offline research workbench for reviewing manually labeled ESPectre movement-score exports from Home Assistant.</p>
+<section class="panel"><h2>Purpose and Scope</h2>
+<p>CSI Lab supports exploratory data-quality review, signal visualization, descriptive statistical inspection, and cross-experiment comparison across offline Home Assistant CSV exports containing three <code>sensor.*_movement_score</code> entities and one <code>input_select.*csi_training_location</code> helper.</p>
+<p class="note">CSI Lab does <strong>not</strong> perform live monitoring, automated location prediction, occupancy inference, participant identification, machine learning, raw CSI collection, or respiratory estimation.</p>
+</section>
+<section class="panel"><h2>Statistical Methodology</h2>
+<ul>
+<li><strong>State-change semantics:</strong> Home Assistant history CSVs record state changes rather than fixed-rate samples. Descriptive metrics summarize the unweighted distribution of recorded state-change events, not time-weighted statistics of a continuous physical signal.</li>
+<li><strong>Summary metrics:</strong> Computed from original SQLite rows (never visualization-downsampled points) using Hyndman-Fan Type 7 linear-interpolation percentiles (<code>p10</code>, <code>p25</code>, <code>median</code>, <code>p75</code>, <code>p90</code>), sample standard deviation with Bessel's correction (<code>n − 1</code>, bounded <code>[0, 1/√2]</code> for <code>[0, 1]</code> scores), and <code>[min, max]</code> box-plot whiskers.</li>
+<li><strong>Label intervals:</strong> Only explicit closed active intervals <code>[start, end)</code> are summarized; inactive states and trailing unfinished labels are excluded. Manual labels represent experimental annotations, not independently verified ground truth.</li>
+<li><strong>Exploratory correlation:</strong> Pairwise Pearson correlation aligns asynchronous streams via non-overlapping 1-second bins (bin arithmetic mean) containing actual measurements from both sensors (minimum {MIN_PAIRED_BINS} paired bins, non-constant variance, binned per visit for location scopes).</li>
+<li><strong>Cross-experiment comparison:</strong> Matches sensors strictly by canonical <code>entity_id</code>, reports recording-level summaries separately without pooling raw measurement events, and does not certify experimental independence.</li>
+</ul>
+</section>
+<section class="panel"><h2>Local Storage, Consent, and Privacy</h2>
+<ul>
+<li>All imported measurements, labels, and optional sensor aliases are stored locally in SQLite with zero external requests, CDNs, or telemetry.</li>
+<li>Explicit consent confirmation is required on import. Duplicate byte-identical CSVs redirect to their existing experiment.</li>
+<li>Optional sensor aliases in <code>sensor_aliases</code> are keyed globally by canonical <code>entity_id</code> and retained independently when individual experiments are deleted; clear an alias and save to remove it.</li>
+<li>Deleting an experiment removes its rows from the active SQLite database (<code>ON DELETE CASCADE</code>) but is not guaranteed secure erasure from filesystem snapshots or backups.</li>
+</ul>
+</section>
+<section class="panel"><h2>Open-Source License</h2>
+<p>CSI Lab is released under the <strong>MIT License</strong>. See <code>LICENSE</code> in the project repository for full terms.</p>
+</section>''',
+        active_nav='about',
+    )
 
 
 @app.post('/import')
@@ -568,8 +625,225 @@ async def update_aliases(sid: int, request: Request):
     return RedirectResponse(f'/sessions/{sid}', status_code=303)
 
 
+SESSION_TABS = (
+    ('overview', 'Overview'),
+    ('timeline', 'Timeline'),
+    ('analysis', 'Analysis'),
+    ('visits', 'Visits'),
+    ('diagnostics', 'Diagnostics'),
+    ('settings', 'Settings'),
+)
+
+
+def parse_compare_ids(raw_ids):
+    """Parse and deduplicate experiment IDs from repeated or comma-separated query params."""
+    parsed = []
+    seen = set()
+    for token in raw_ids:
+        for part in str(token).split(','):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                sid = int(part)
+            except ValueError as exc:
+                raise HTTPException(400, f'Invalid experiment ID: {part}') from exc
+            if sid <= 0:
+                raise HTTPException(400, f'Invalid experiment ID: {part}')
+            if sid not in seen:
+                seen.add(sid)
+                parsed.append(sid)
+    return parsed
+
+
+def load_comparison(conn, sids):
+    """Validate selection bounds and compute cross-experiment comparison."""
+    if len(sids) < MIN_COMPARE_SESSIONS or len(sids) > MAX_COMPARE_SESSIONS:
+        raise HTTPException(400, f'Select between {MIN_COMPARE_SESSIONS} and {MAX_COMPARE_SESSIONS} distinct experiments to compare.')
+    analyses = []
+    for sid in sids:
+        analysis, _ = compute_session_analysis(conn, sid)
+        analyses.append(analysis)
+    return compare_experiments(analyses)
+
+
+@app.get('/compare/data')
+def compare_data(ids: list[str] = Query(default=[])):
+    sids = parse_compare_ids(ids)
+    with closing(db()) as conn:
+        return load_comparison(conn, sids)
+
+
+@app.get('/compare', response_class=HTMLResponse)
+def compare_page(ids: list[str] = Query(default=[])):
+    with closing(db()) as conn:
+        all_rows = conn.execute(
+            'SELECT s.id, s.name, s.imported, '
+            '(SELECT COUNT(*) FROM samples WHERE session_id=s.id) AS n, '
+            '(SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l '
+            'FROM sessions s ORDER BY id DESC'
+        ).fetchall()
+
+        selected_sids = []
+        error_msg = None
+        comparison = None
+        if ids:
+            try:
+                selected_sids = parse_compare_ids(ids)
+                comparison = load_comparison(conn, selected_sids)
+            except HTTPException as exc:
+                error_msg = exc.detail
+
+    selected_set = set(selected_sids)
+    if not all_rows:
+        picker_html = '<p class="muted">No experiments imported yet. <a href="/">Import experiments</a> first to compare them.</p>'
+    else:
+        checks = ''.join(
+            f'<label class="cmp-item"><input type="checkbox" name="ids" value="{r["id"]}"{" checked" if r["id"] in selected_set else ""}>'
+            f'<span class="cmp-item-meta"><strong>{esc(r["name"])}</strong>'
+            f'<span class="muted">{esc(r["imported"])} · {r["n"]:,} measurements · {r["l"]:,} labels</span></span></label>'
+            for r in all_rows
+        )
+        picker_html = (
+            f'<form action="/compare" method="get">'
+            f'<p class="muted">Select between {MIN_COMPARE_SESSIONS} and {MAX_COMPARE_SESSIONS} experiments for side-by-side offline comparison.</p>'
+            f'<div class="cmp-grid">{checks}</div>'
+            f'<button type="submit">Compare selected experiments</button></form>'
+        )
+
+    banner = ''
+    if error_msg:
+        banner = f'<div class="diag-item err"><span class="badge err">Selection error</span>{esc(error_msg)}</div>'
+    elif not ids:
+        if len(all_rows) < MIN_COMPARE_SESSIONS:
+            banner = f'<p class="note">Import at least {MIN_COMPARE_SESSIONS} experiments to run a cross-experiment comparison.</p>'
+        else:
+            banner = f'<p class="note">Choose {MIN_COMPARE_SESSIONS} to {MAX_COMPARE_SESSIONS} experiments above and click <strong>Compare selected experiments</strong>.</p>'
+
+    results_html = ''
+    scripts = ''
+    if comparison:
+        summary_row_list = []
+        for s in comparison['summaries']:
+            overlap_badge = (
+                f'<br><span class="badge warn">Overlaps: {esc(", ".join(s["overlapping_names"]))}</span>'
+                if s['overlapping_names'] else ''
+            )
+            start_txt = esc(fmt_time(s['domain_start'])) if s['domain_start'] is not None else '—'
+            end_txt = esc(fmt_time(s['domain_end'])) if s['domain_end'] is not None else '—'
+            sensors_col = '<br>'.join(
+                f'<code>{esc(se["entity"])}</code>' + (f' ({esc(se["alias"])})' if se['alias'] else '')
+                for se in s['sensors']
+            )
+            summary_row_list.append(
+                f'<tr><td><a href="/sessions/{s["session_id"]}">{esc(s["name"])}</a>{overlap_badge}</td>'
+                f'<td>{start_txt}<br>→ {end_txt}</td>'
+                f'<td class="num">{s["total_samples"]:,}</td>'
+                f'<td class="num">{s["location_count"]}</td>'
+                f'<td class="num">{s["closed_visit_count"]}</td>'
+                f'<td class="num">{s["total_labeled_duration_s"]:.1f}s</td>'
+                f'<td>{sensors_col}</td>'
+                f'<td class="num">{s["invalid_records"]:,} / {s["ignored_records"]:,}</td></tr>'
+            )
+        summary_rows = ''.join(summary_row_list)
+
+        rd = comparison['repeatability_diagnostics']
+        diag_items = []
+        if rd['matching_sensors']:
+            canon_codes = ', '.join(f'<code>{esc(c["entity"])}</code>' for c in comparison['canonical_sensors'])
+            diag_items.append(('ok', 'Sensor configuration', f'All selected experiments share the same 3 canonical sensor entity IDs: {canon_codes}.'))
+        else:
+            cfg_desc = '; '.join(
+                f"{', '.join(esc(s['name']) for s in cfg['sessions'])} → [{', '.join(f'<code>{esc(e)}</code>' for e in cfg['entities'])}]"
+                for cfg in rd['distinct_configurations']
+            )
+            diag_items.append(('warn', 'Different sensors', f"Experiments use different canonical sensor configurations ({cfg_desc}). Per-sensor cross-experiment comparisons are disabled rather than equating different sensors."))
+
+        if rd['overlapping_pairs']:
+            ov_list = '; '.join(
+                f"{esc(p['session_a']['name'])} &amp; {esc(p['session_b']['name'])} ({p['overlap_seconds']:.1f}s overlap)"
+                for p in rd['overlapping_pairs']
+            )
+            diag_items.append(('warn', 'Overlapping ranges', f"Potentially overlapping recording time ranges detected: {ov_list}. Overlapping exports must not contribute to claims of independent repeatability."))
+        else:
+            diag_items.append(('ok', 'Time-range check', 'No overlapping recording time ranges detected among selected experiments. Non-overlapping timestamps alone do not prove experimental independence.'))
+
+        if rd['single_recording_locations']:
+            singles = ', '.join(f"{esc(item['label'])} ({esc(item['recording']['name'])})" for item in rd['single_recording_locations'])
+            diag_items.append(('warn', 'Single-recording locations', f"Locations appearing in only one selected recording: {singles}."))
+
+        if rd['multi_recording_locations']:
+            multis = ', '.join(f"{esc(item['label'])} ({item['recording_count']}/{len(comparison['summaries'])} recordings)" for item in rd['multi_recording_locations'])
+            diag_items.append(('ok', 'Multi-recording locations', f"Locations appearing in multiple selected recordings: {multis}."))
+
+        if rd['duration_and_coverage']:
+            dur_txt = '; '.join(
+                f"{esc(d['label'])}: duration {d['min_duration_s']:.1f}s–{d['max_duration_s']:.1f}s, visits {d['min_visits']}–{d['max_visits']}"
+                for d in rd['duration_and_coverage']
+            )
+            diag_items.append(('ok', 'Coverage variation', f"Label duration and visit-count ranges across recordings: {dur_txt}."))
+
+        if rd['missing_sensor_observations']:
+            miss_txt = '; '.join(
+                f"{esc(m['session_name'])} · {esc(m['location'])} (<code>{esc(m['entity'])}</code>)"
+                for m in rd['missing_sensor_observations'][:6]
+            )
+            extra = f" (+{len(rd['missing_sensor_observations']) - 6} more)" if len(rd['missing_sensor_observations']) > 6 else ''
+            diag_items.append(('warn', 'Missing observations', f"Zero measurements recorded for a sensor in a labeled location: {miss_txt}{extra}."))
+
+        if rd['short_and_unfinished_issues']:
+            issue_txt = '; '.join(
+                f"{esc(it['session_name'])} ("
+                + ', '.join(
+                    p for p in [
+                        f"{it['short_visit_count']} short" if it['short_visit_count'] else '',
+                        f"{it['incomplete_visit_count']} incomplete" if it['incomplete_visit_count'] else '',
+                        'carried-forward initial label' if it['has_carried_forward_initial'] else '',
+                        'unfinished trailing label' if it['has_unfinished_trailing'] else '',
+                    ] if p
+                )
+                + ')'
+                for it in rd['short_and_unfinished_issues']
+            )
+            diag_items.append(('warn', 'Label & visit caveats', f"Recordings with short/incomplete visits or open boundary labels: {issue_txt}."))
+
+        diag_html = ''.join(
+            f'<div class="diag-item {"warn" if sev == "warn" else ""}">'
+            f'<span class="badge {"warn" if sev == "warn" else ""}">{esc(badge)}</span>{msg}</div>'
+            for sev, badge, msg in diag_items
+        )
+        ids_csv = ','.join(str(sid) for sid in comparison['session_ids'])
+
+        results_html = f'''
+<section class="panel"><h2>Comparison summary</h2>
+<p class="muted">Sensors are matched strictly by canonical <code>entity_id</code> (never by alias or positional node index). Counts reflect recorded state changes rather than fixed-rate samples.</p>
+<div class="scroll"><table><thead><tr><th>Experiment</th><th>Recording date range (UTC)</th><th class="num">Measurements</th><th class="num">Locations</th><th class="num">Closed visits</th><th class="num">Labeled duration</th><th>Canonical sensors</th><th class="num">Invalid / Ignored</th></tr></thead><tbody>{summary_rows}</tbody></table></div>
+</section>
+<section class="panel"><h2>Comparative descriptive analysis</h2>
+<p class="muted">Recording-level summaries are shown separately (equal weight per recording; raw measurement events are never pooled across recordings). Exploratory descriptive evidence only.</p>
+<div id="compare-interactive" data-session-ids="{esc(ids_csv)}"><p class="muted">Loading comparative charts…</p></div>
+</section>
+<section class="panel"><h2>Experimental repeatability diagnostics</h2>
+<p class="muted">Exploratory assessment of coverage, configuration parity, overlaps, and boundary caveats. CSI Lab does not certify experimental independence, rank locations, calculate localization accuracy, or compute a composite reliability score.</p>
+<div class="diag-list">{diag_html}</div>
+</section>'''
+        scripts = '<script src="/static/compare.js" defer></script>'
+
+    return page(
+        'Compare experiments',
+        f'''<h1>Cross-experiment comparison</h1>
+<p class="muted">Compare two to five imported Home Assistant recordings offline. Sensors are aligned by canonical entity ID and recording-level results are kept separate.</p>
+<section class="panel"><h2>Select experiments ({MIN_COMPARE_SESSIONS}–{MAX_COMPARE_SESSIONS})</h2>{picker_html}</section>
+{banner}{results_html}''',
+        scripts=scripts,
+        active_nav='compare',
+    )
+
+
 @app.get('/sessions/{sid}', response_class=HTMLResponse)
-def session(sid: int):
+def session(sid: int, tab: str = 'overview'):
+    valid_tab_keys = {k for k, _ in SESSION_TABS}
+    active_tab = tab if tab in valid_tab_keys else 'overview'
     with closing(db()) as conn:
         analysis, s = compute_session_analysis(conn, sid)
     sensors_meta = analysis['sensors']
@@ -603,6 +877,41 @@ def session(sid: int):
     open_label = diag['unfinished_trailing_label'] is not None
     warning = '<p class="note">The final active label has no explicit end and is excluded from duration summaries.</p>' if open_label else ''
 
+    # Concise Overview quality summary counts
+    warn_count = (
+        int(diag['carried_forward_initial_label'] is not None)
+        + int(diag['unfinished_trailing_label'] is not None)
+        + int(diag['label_duplicate_timestamps'] > 0)
+        + sum(1 for d in diag['per_sensor'].values() if d['extended_gap_count'] > 0)
+        + sum(1 for d in diag['per_sensor'].values() if d['duplicate_timestamps'] > 0 and d['conflicting_duplicates'] == 0)
+        + int(bool(diag['short_visits']))
+        + int(bool(diag['incomplete_visits']))
+        + int(bool(diag['low_repeat_locations']))
+        + int(bool(diag['overlapping_sessions']))
+    )
+    anom_count = int(diag['invalid_records'] > 0) + sum(
+        1 for d in diag['per_sensor'].values() if d['conflicting_duplicates'] > 0
+    )
+    overview_quality = (
+        f'<section class="panel"><h2>Data-quality summary</h2>'
+        f'<p>Detected <strong>{anom_count}</strong> data anomaly flag(s) and <strong>{warn_count}</strong> sampling/label warning(s) '
+        f'(invalid selected CSV rows: {s["invalid"]:,}; unrelated ignored rows: {s["ignored"]:,}). '
+        f'<button type="button" class="tl-btn" data-goto-tab="diagnostics">Open Diagnostics tab →</button></p></section>'
+    )
+
+    sensor_coverage_section = (
+        f'<section class="panel" id="sensors-panel"><h2>Sensor coverage</h2>'
+        f'<p class="muted">Invalid selected records: {s["invalid"]:,} · Ignored unrelated records: {s["ignored"]:,}. Percentiles and standard deviation are computed from original SQLite measurements (event-weighted across recorded state changes, not time-weighted continuous signals).</p>'
+        f'<div class="scroll"><table><thead><tr><th>Sensor</th><th class="num">Records</th><th>First reading</th><th>Last reading</th><th class="num">Mean</th><th class="num">Median</th><th class="num">SD</th></tr></thead><tbody>{nodes}</tbody></table></div></section>'
+    )
+    no_visits_row = '<tr><td colspan="6">No closed labeled visits.</td></tr>'
+    location_coverage_section = (
+        f'<section class="panel"><h2>Location coverage</h2>'
+        f'<p class="muted">Only closed manual label intervals are included. Columns show recorded measurements within those intervals.</p>'
+        f'<div class="scroll"><table><thead><tr><th>Location</th><th class="num">Visits</th><th class="num">Duration</th>{headings}</tr></thead>'
+        f'<tbody>{room_rows or no_visits_row}</tbody></table></div></section>'
+    )
+
     timeline_section = f'''<section class="panel" id="timeline-panel" data-session-id="{sid}"><h2>Signal timeline</h2><p class="muted">Processed Home Assistant movement scores (0–1, not raw CSI). Scroll or pinch to zoom, drag to pan, and hover or tap to inspect recorded state-change timestamps. Labels reflect manual experimental annotations rather than independently verified ground truth.</p><div class="tl-controls"><div class="tl-btn-group"><button type="button" class="tl-btn" id="tl-zoom-in" title="Zoom in (+)">Zoom in +</button><button type="button" class="tl-btn" id="tl-zoom-out" title="Zoom out (-)">Zoom out −</button><button type="button" class="tl-btn" id="tl-pan-left" title="Pan left (Left Arrow)">← Pan</button><button type="button" class="tl-btn" id="tl-pan-right" title="Pan right (Right Arrow)">Pan →</button><button type="button" class="tl-btn" id="tl-reset" title="Reset zoom (0)">Reset zoom</button></div><span class="tl-range" id="timeline-range"></span></div><div class="tl-legend" id="timeline-legend"></div><p class="note timeline-status" id="timeline-status">Loading timeline data…</p><div class="tl-wrap" id="timeline-wrap"><canvas id="timeline-canvas" tabindex="0" aria-label="Interactive movement score timeline"></canvas><div class="tl-tooltip" id="timeline-tooltip" hidden></div></div><p class="muted"><small>Gaps show intervals with no recorded state changes (steady state or unrecorded interval), not proven sensor failure. Missing measurements are not interpolated.</small></p></section>'''
 
     profiles_section = '<section class="panel" id="profiles-panel"><h2>Location signal profiles</h2><p class="muted">Descriptive distributions over recorded state-change events (not uniformly sampled or time-weighted statistics of a continuous signal). Higher movement scores do not establish physical proximity.</p><div id="profiles-root"><p class="muted">Loading location profiles…</p></div></section>'
@@ -611,16 +920,37 @@ def session(sid: int):
     diagnostics_section = render_diagnostics_html(diag, sensors_meta)
     visits_section = render_visits_html(analysis)
 
+    settings_section = (
+        f'<section class="panel"><h2>Optional local sensor aliases</h2>'
+        f'<p class="muted">Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to Node 1–3.</p>'
+        f'<form action="/sessions/{sid}/aliases" method="post"><input type="hidden" name="token" value="{CSRF}"><div class="alias-grid">{alias_fields}</div><button type="submit">Save aliases</button></form></section>'
+        f'<section class="panel"><h2>Data retention</h2>'
+        f'<p class="muted">Imported measurements and labels are stored locally in SQLite without keeping the original CSV file. Deleting an experiment removes its rows from the active SQLite database (<code>ON DELETE CASCADE</code>), while canonical sensor aliases in <code>sensor_aliases</code> persist unless cleared above. SQLite deletion is not guaranteed secure erasure from filesystem snapshots or volume backups.</p></section>'
+        f'<section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>'
+    )
+
+    tab_buttons = ''.join(
+        f'<button type="button" role="tab" id="tab-{k}" data-tab="{k}" aria-controls="panel-{k}" '
+        f'aria-selected="{"true" if k == active_tab else "false"}" tabindex="{"0" if k == active_tab else "-1"}">{label}</button>'
+        for k, label in SESSION_TABS
+    )
+    panels_html = ''.join([
+        f'<div role="tabpanel" id="panel-overview" data-tab-panel="overview" aria-labelledby="tab-overview"{" hidden" if active_tab != "overview" else ""}>{overview_quality}{sensor_coverage_section}{location_coverage_section}</div>',
+        f'<div role="tabpanel" id="panel-timeline" data-tab-panel="timeline" aria-labelledby="tab-timeline"{" hidden" if active_tab != "timeline" else ""}>{timeline_section}</div>',
+        f'<div role="tabpanel" id="panel-analysis" data-tab-panel="analysis" aria-labelledby="tab-analysis"{" hidden" if active_tab != "analysis" else ""}>{profiles_section}{distribution_section}{correlation_section}</div>',
+        f'<div role="tabpanel" id="panel-visits" data-tab-panel="visits" aria-labelledby="tab-visits"{" hidden" if active_tab != "visits" else ""}>{visits_section}</div>',
+        f'<div role="tabpanel" id="panel-diagnostics" data-tab-panel="diagnostics" aria-labelledby="tab-diagnostics"{" hidden" if active_tab != "diagnostics" else ""}>{diagnostics_section}</div>',
+        f'<div role="tabpanel" id="panel-settings" data-tab-panel="settings" aria-labelledby="tab-settings"{" hidden" if active_tab != "settings" else ""}>{settings_section}</div>',
+    ])
+
     return page(
         s['name'],
         f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p>'''
         f'''<div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['overall']['count'] for r in sensors_meta):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(locations)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(visits)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(loc['total_duration_s'] for loc in locations):.1f}s</strong></div></div>'''
-        f'''<p class="note">This release evaluates data availability and descriptive signal characteristics, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}{timeline_section}{profiles_section}{distribution_section}{correlation_section}{diagnostics_section}'''
-        f'''<section class="panel" id="sensors-panel"><h2>Sensor coverage &amp; aliases</h2><p class="muted">Invalid selected records: {s['invalid']:,} · Ignored unrelated records: {s['ignored']:,}. Percentiles and standard deviation are computed from original SQLite measurements (event-weighted across recorded state changes, not time-weighted continuous signals).</p><div class="scroll"><table><thead><tr><th>Sensor</th><th class="num">Records</th><th>First reading</th><th>Last reading</th><th class="num">Mean</th><th class="num">Median</th><th class="num">SD</th></tr></thead><tbody>{nodes}</tbody></table></div><h3>Optional local sensor aliases</h3><p class="muted"><small>Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to Node 1–3.</small></p><form action="/sessions/{sid}/aliases" method="post"><input type="hidden" name="token" value="{CSRF}"><div class="alias-grid">{alias_fields}</div><button type="submit">Save aliases</button></form></section>'''
-        f'''<section class="panel"><h2>Location coverage</h2><p class="muted">Only closed manual label intervals are included. Columns show recorded measurements within those intervals.</p><div class="scroll"><table><thead><tr><th>Location</th><th class="num">Visits</th><th class="num">Duration</th>{headings}</tr></thead><tbody>{room_rows or '<tr><td colspan="6">No closed labeled visits.</td></tr>'}</tbody></table></div></section>'''
-        f'''{visits_section}'''
-        f'''<section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database. This is not guaranteed secure erasure from the filesystem or backups.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>''',
-        scripts='<script src="/static/timeline.js" defer></script><script src="/static/analysis.js" defer></script>',
+        f'''<p class="note">This release evaluates data availability and descriptive signal characteristics, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}'''
+        f'''<div id="session-tabs"><div class="tablist" role="tablist" aria-label="Experiment workspace">{tab_buttons}</div>{panels_html}</div>''',
+        scripts='<script src="/static/tabs.js" defer></script><script src="/static/timeline.js" defer></script><script src="/static/analysis.js" defer></script>',
+        active_nav='experiments',
     )
 
 

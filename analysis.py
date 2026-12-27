@@ -35,6 +35,8 @@ SHORT_VISIT_SECONDS = 10.0
 MIN_REPEAT_VISITS = 2
 MIN_LOCATION_SAMPLES = 10
 MAX_ALIAS_LENGTH = 50
+MIN_COMPARE_SESSIONS = 2
+MAX_COMPARE_SESSIONS = 5
 
 
 def percentile_type7(sorted_vals, p):
@@ -549,5 +551,294 @@ def analyze_experiment(
                 'min_repeat_visits': MIN_REPEAT_VISITS,
                 'min_location_samples': MIN_LOCATION_SAMPLES,
             },
+        },
+    }
+
+
+def _recording_level_variability(stats_list):
+    """Compute unweighted descriptive spread across per-recording summaries.
+
+    Never pools raw measurement events across recordings so exports with more
+    state-change rows do not receive disproportionate weight.
+    """
+    means = [st['mean'] for st in stats_list if st is not None and st['mean'] is not None]
+    medians = [st['median'] for st in stats_list if st is not None and st['median'] is not None]
+    k = len(means)
+    if k == 0:
+        return {
+            'contributing_recordings': 0,
+            'mean_min': None,
+            'mean_max': None,
+            'mean_of_means': None,
+            'mean_sd': None,
+            'median_min': None,
+            'median_max': None,
+            'median_of_medians': None,
+        }
+    if k == 1:
+        return {
+            'contributing_recordings': 1,
+            'mean_min': float(means[0]),
+            'mean_max': float(means[0]),
+            'mean_of_means': float(means[0]),
+            'mean_sd': None,
+            'median_min': float(medians[0]),
+            'median_max': float(medians[0]),
+            'median_of_medians': float(medians[0]),
+        }
+    avg_mean = sum(means) / k
+    mean_sd = math.sqrt(sum((m - avg_mean) ** 2 for m in means) / (k - 1))
+    sorted_meds = sorted(medians)
+    return {
+        'contributing_recordings': k,
+        'mean_min': float(min(means)),
+        'mean_max': float(max(means)),
+        'mean_of_means': float(avg_mean),
+        'mean_sd': float(mean_sd),
+        'median_min': float(sorted_meds[0]),
+        'median_max': float(sorted_meds[-1]),
+        'median_of_medians': percentile_type7(sorted_meds, 0.50),
+    }
+
+
+def compare_experiments(analyses):
+    """Build cross-experiment comparison and repeatability diagnostics.
+
+    Reuses Phase 0.2B per-session ``analyze_experiment`` outputs. Matches
+    sensors strictly by canonical ``entity_id`` (never by alias or positional
+    node index) and never pools raw measurement events across recordings.
+    """
+    if not (MIN_COMPARE_SESSIONS <= len(analyses) <= MAX_COMPARE_SESSIONS):
+        raise ValueError(
+            f'Select between {MIN_COMPARE_SESSIONS} and {MAX_COMPARE_SESSIONS} experiments to compare.'
+        )
+
+    summaries = []
+    config_groups = defaultdict(list)
+    for a in analyses:
+        diag = a['diagnostics']
+        sensors = a['sensors']
+        canonical_entities = sorted(s['entity'] for s in sensors)
+        config_key = tuple(canonical_entities)
+        config_groups[config_key].append({'id': a['session_id'], 'name': a['name']})
+        summaries.append({
+            'session_id': a['session_id'],
+            'name': a['name'],
+            'label_entity': a['label_entity'],
+            'domain_start': diag['domain_start'],
+            'domain_end': diag['domain_end'],
+            'duration_s': diag['duration_s'],
+            'total_samples': sum(s['overall']['count'] for s in sensors),
+            'location_count': len(a['locations']),
+            'locations': [loc['label'] for loc in a['locations']],
+            'closed_visit_count': len(a['visits']),
+            'total_labeled_duration_s': sum(loc['total_duration_s'] for loc in a['locations']),
+            'canonical_entities': canonical_entities,
+            'sensors': [
+                {
+                    'entity': s['entity'],
+                    'node': s['node'],
+                    'alias': s['alias'],
+                    'display_name': s['display_name'],
+                    'count': s['overall']['count'],
+                }
+                for s in sorted(sensors, key=lambda item: item['entity'])
+            ],
+            'invalid_records': diag['invalid_records'],
+            'ignored_records': diag['ignored_records'],
+            'carried_forward_initial_label': diag['carried_forward_initial_label'],
+            'unfinished_trailing_label': diag['unfinished_trailing_label'],
+            'short_visit_count': len(diag['short_visits']),
+            'incomplete_visit_count': len(diag['incomplete_visits']),
+        })
+
+    # Detect pairwise time-range overlaps among the selected experiments
+    overlapping_pairs = []
+    overlap_ids_by_session = defaultdict(list)
+    for i in range(len(summaries)):
+        si = summaries[i]
+        if si['domain_start'] is None or si['domain_end'] is None:
+            continue
+        for j in range(i + 1, len(summaries)):
+            sj = summaries[j]
+            if sj['domain_start'] is None or sj['domain_end'] is None:
+                continue
+            if sj['domain_end'] >= si['domain_start'] and si['domain_end'] >= sj['domain_start']:
+                overlap_s = max(
+                    0.0,
+                    min(si['domain_end'], sj['domain_end']) - max(si['domain_start'], sj['domain_start']),
+                )
+                same_cfg = tuple(si['canonical_entities']) == tuple(sj['canonical_entities'])
+                overlapping_pairs.append({
+                    'session_a': {'id': si['session_id'], 'name': si['name']},
+                    'session_b': {'id': sj['session_id'], 'name': sj['name']},
+                    'overlap_seconds': float(overlap_s),
+                    'matching_sensors': same_cfg,
+                })
+                overlap_ids_by_session[si['session_id']].append(sj['name'])
+                overlap_ids_by_session[sj['session_id']].append(si['name'])
+
+    for s in summaries:
+        s['overlapping_names'] = overlap_ids_by_session.get(s['session_id'], [])
+
+    matching_sensors = len(config_groups) == 1
+    canonical_sensors = []
+    if matching_sensors:
+        # Use canonical sorted entity order; show all aliases observed per entity across selected recordings
+        ref_entities = next(iter(config_groups))
+        for e in ref_entities:
+            aliases_seen = []
+            for a in analyses:
+                match = next((s for s in a['sensors'] if s['entity'] == e), None)
+                if match and match['alias'] and match['alias'] not in aliases_seen:
+                    aliases_seen.append(match['alias'])
+            canonical_sensors.append({
+                'entity': e,
+                'display_name': aliases_seen[0] if len(aliases_seen) == 1 else (', '.join(aliases_seen) if aliases_seen else e),
+                'aliases': aliases_seen,
+            })
+
+    # Location coverage & repeatability across all selected recordings
+    loc_map_by_session = {
+        a['session_id']: {loc['label']: loc for loc in a['locations']}
+        for a in analyses
+    }
+    all_location_names = sorted({
+        loc['label'] for a in analyses for loc in a['locations']
+    })
+
+    location_comparisons = []
+    single_recording_locations = []
+    multi_recording_locations = []
+    duration_coverage_notes = []
+    missing_sensor_observations = []
+
+    for loc_name in all_location_names:
+        present_sessions = []
+        per_recording = []
+        for a in analyses:
+            loc = loc_map_by_session[a['session_id']].get(loc_name)
+            if loc is None:
+                per_recording.append({
+                    'session_id': a['session_id'],
+                    'session_name': a['name'],
+                    'present': False,
+                    'visit_count': 0,
+                    'duration_s': 0.0,
+                    'sensors': {},
+                })
+            else:
+                present_sessions.append({'id': a['session_id'], 'name': a['name']})
+                sensor_dict = {}
+                for e in (s['entity'] for s in canonical_sensors) if matching_sensors else sorted(loc['sensors']):
+                    st = loc['sensors'].get(e)
+                    if st is not None:
+                        sensor_dict[e] = st
+                        if st['count'] == 0:
+                            missing_sensor_observations.append({
+                                'session_id': a['session_id'],
+                                'session_name': a['name'],
+                                'location': loc_name,
+                                'entity': e,
+                            })
+                per_recording.append({
+                    'session_id': a['session_id'],
+                    'session_name': a['name'],
+                    'present': True,
+                    'visit_count': loc['visit_count'],
+                    'duration_s': loc['total_duration_s'],
+                    'sensors': sensor_dict,
+                })
+
+        rec_count = len(present_sessions)
+        is_single = rec_count < 2
+        if is_single:
+            single_recording_locations.append({
+                'label': loc_name,
+                'recording': present_sessions[0],
+            })
+        else:
+            multi_recording_locations.append({
+                'label': loc_name,
+                'recording_count': rec_count,
+                'recordings': present_sessions,
+            })
+            durs = [r['duration_s'] for r in per_recording if r['present']]
+            vcounts = [r['visit_count'] for r in per_recording if r['present']]
+            duration_coverage_notes.append({
+                'label': loc_name,
+                'recording_count': rec_count,
+                'min_duration_s': float(min(durs)),
+                'max_duration_s': float(max(durs)),
+                'min_visits': min(vcounts),
+                'max_visits': max(vcounts),
+            })
+
+        across_recording = {}
+        if matching_sensors:
+            for cs in canonical_sensors:
+                e = cs['entity']
+                rec_stats = [
+                    r['sensors'].get(e) for r in per_recording if r['present']
+                ]
+                across_recording[e] = _recording_level_variability(rec_stats)
+
+        location_comparisons.append({
+            'label': loc_name,
+            'recordings_present': rec_count,
+            'total_recordings': len(analyses),
+            'is_single_recording': is_single,
+            'per_recording': per_recording,
+            'across_recording': across_recording,
+        })
+
+    short_and_unfinished_issues = [
+        {
+            'session_id': s['session_id'],
+            'session_name': s['name'],
+            'short_visit_count': s['short_visit_count'],
+            'incomplete_visit_count': s['incomplete_visit_count'],
+            'has_carried_forward_initial': s['carried_forward_initial_label'] is not None,
+            'has_unfinished_trailing': s['unfinished_trailing_label'] is not None,
+        }
+        for s in summaries
+        if (
+            s['short_visit_count'] > 0
+            or s['incomplete_visit_count'] > 0
+            or s['carried_forward_initial_label'] is not None
+            or s['unfinished_trailing_label'] is not None
+        )
+    ]
+
+    repeatability_diagnostics = {
+        'matching_sensors': matching_sensors,
+        'distinct_configurations': [
+            {'entities': list(cfg), 'sessions': sess_list}
+            for cfg, sess_list in config_groups.items()
+        ],
+        'single_recording_locations': single_recording_locations,
+        'multi_recording_locations': multi_recording_locations,
+        'overlapping_pairs': overlapping_pairs,
+        'duration_and_coverage': duration_coverage_notes,
+        'missing_sensor_observations': missing_sensor_observations,
+        'short_and_unfinished_issues': short_and_unfinished_issues,
+    }
+
+    return {
+        'session_ids': [s['session_id'] for s in summaries],
+        'matching_sensors': matching_sensors,
+        'unavailable_reason': (
+            None
+            if matching_sensors
+            else 'Selected experiments use different canonical sensor entity configurations. Per-sensor cross-experiment comparisons are disabled rather than equating different sensors.'
+        ),
+        'canonical_sensors': canonical_sensors,
+        'summaries': summaries,
+        'locations': location_comparisons,
+        'repeatability_diagnostics': repeatability_diagnostics,
+        'conventions': {
+            'recording_weighting': 'Equal weight per recording summary (raw measurement events are never pooled across recordings)',
+            'sensor_matching': 'Canonical sensor entity_id only (aliases and positional node indices are not used to match sensors across recordings)',
+            'state_change_semantics': 'Event-weighted descriptive statistics of recorded state changes (not time-weighted statistics of a continuous signal)',
         },
     }

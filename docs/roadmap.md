@@ -21,9 +21,10 @@
 - Grouped visit-level comparison (identifying single-visit locations and within-session visit variability) and transparent data-quality diagnostics (gaps, duplicate/conflicting timestamps, carried-forward initial labels, unfinished labels, short/incomplete visits, overlapping exports).
 - Optional local sensor aliases stored globally by canonical `entity_id` in an additive backward-compatible SQLite table (`sensor_aliases`). Aliases apply across experiments sharing those entity IDs and are retained independently when individual experiments are deleted (clear an alias field and save to remove it).
 
-### Phase 0.2C — Experimental Repeatability Reports
-- Cross-experiment repeatability summaries across genuinely independent offline recordings.
-- Structured offline review summaries highlighting data completeness, label coverage, and caveats without predictive claims.
+### Phase 0.2C — Experiment Comparison and Interface Refinement
+- Application-level navigation (`Experiments`, `Compare`, `About`), including a concise `/about` methodology, storage, consent, and MIT license overview.
+- Accessible six-tab experiment workspace (`Overview`, `Timeline`, `Analysis`, `Visits`, `Diagnostics`, `Settings`) with keyboard navigation, direct `?tab=`/hash links, and resize-aware chart rendering without redundant API calls.
+- Cross-experiment comparison workspace (`/compare` and `/compare/data`) supporting 2–5 selected experiments, matching sensors strictly by canonical `entity_id`, preserving separate recording-level summaries (never pooling raw events), side-by-side distribution box plots, and exploratory repeatability diagnostics without certifying independence or scoring reliability.
 
 ## Provisional Future Research Directions
 

@@ -921,6 +921,12 @@
     });
   }
 
+  document.addEventListener('csi:tabchange', function (e) {
+    if (e && e.detail && e.detail.tab === 'timeline' && state.data) {
+      draw();
+    }
+  });
+
   // Initial load
   fetch('/sessions/' + encodeURIComponent(sessionId) + '/timeline')
     .then(function (r) {
