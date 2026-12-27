@@ -1,6 +1,6 @@
 services:
   csi-lab:
-    image: csi-lab:0.1.0
+    image: csi-lab:0.2.0
     pull_policy: never
     container_name: csi-lab
     restart: unless-stopped

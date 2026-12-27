@@ -1,5 +1,8 @@
+from pathlib import Path
+import re
 from fastapi.testclient import TestClient
 from app import (
+    APP_VERSION,
     CSRF,
     MAX_TIMELINE_TOTAL_POINTS,
     app,
@@ -388,5 +391,25 @@ def test_timeline_adaptive_budget_for_sixteen_sensors(tmp_path, monkeypatch):
     assert tl['max_points_per_sensor'] == MAX_TIMELINE_TOTAL_POINTS // 16
     assert tl['displayed_samples'] <= MAX_TIMELINE_TOTAL_POINTS
     assert all(len(s['points']) <= tl['max_points_per_sensor'] for s in tl['series'])
+
+
+def test_release_version_consistency(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'ver.db'))
+    client = TestClient(app)
+
+    assert APP_VERSION == '0.2.0'
+    assert app.version == APP_VERSION
+
+    home_text = client.get('/').text
+    about_text = client.get('/about').text
+    assert f'v{APP_VERSION} · Offline research' in home_text
+    assert f'v{APP_VERSION}' in about_text
+
+    root = Path(__file__).resolve().parent.parent
+    compose_text = (root / 'compose.yaml').read_text(encoding='utf-8')
+    readme_text = (root / 'README.md').read_text(encoding='utf-8')
+    assert f'image: csi-lab:{APP_VERSION}' in compose_text
+    assert f'csi-lab:{APP_VERSION}' in readme_text
+    assert f'Version {APP_VERSION}' in readme_text
 
 

@@ -38,6 +38,7 @@ MAX_ROWS = 100_000
 MAX_TIMELINE_POINTS_PER_SENSOR = 4000
 MAX_TIMELINE_TOTAL_POINTS = 16000
 MIN_TIMELINE_POINTS_PER_SENSOR = 100
+APP_VERSION = '0.2.0'
 CSS = '''
 :root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3;--warn-bg:#fef3c7;--warn-ink:#92400e;--warn-line:#f59e0b;--err-bg:#fee2e2;--err-ink:#991b1b;--err-line:#ef4444} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631;--warn-bg:#2f2209;--warn-ink:#fcd34d;--warn-line:#b45309;--err-bg:#3b1414;--err-ink:#fca5a5;--err-line:#dc2626}}
 *{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}h3{font-size:16px;margin:16px 0 8px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file],select{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}select.inline-select{display:inline-block;width:auto;min-width:180px;padding:7px 10px;font-size:13px}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}button:disabled{opacity:.45;cursor:not-allowed}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
@@ -69,7 +70,7 @@ def page(title, body, status=200, scripts='', active_nav=''):
         for key, href, label in nav_links
     )
     return HTMLResponse(
-        f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><div class="hdr-left"><a href="/">CSI Lab</a><nav class="top-nav" aria-label="Main navigation">{nav_html}</nav></div><span class="tag">v0.1.0 · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main>{scripts}</body></html>''',
+        f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} | CSI Lab</title><style>{CSS}</style></head><body><main><header><div class="hdr-left"><a href="/">CSI Lab</a><nav class="top-nav" aria-label="Main navigation">{nav_html}</nav></div><span class="tag">v{APP_VERSION} · Offline research</span></header>{body}<footer>Local experiment review · No live tracking · Import only your own or explicitly consented data.</footer></main>{scripts}</body></html>''',
         status_code=status,
     )
 
@@ -166,7 +167,7 @@ def db():
     return conn
 
 
-app = FastAPI(title='CSI Lab', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='CSI Lab', version=APP_VERSION, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=Path(__file__).resolve().parent / 'static'), name='static')
 CSRF = secrets.token_urlsafe(32)
 
@@ -220,7 +221,7 @@ def about():
         f'''<h1>About CSI Lab</h1>
 <p class="muted">A local-first, consent-based offline research workbench for reviewing manually labeled ESPectre movement-score exports from Home Assistant.</p>
 <section class="panel"><h2>Purpose and Scope</h2>
-<p>CSI Lab supports exploratory data-quality review, signal visualization, descriptive statistical inspection, and cross-experiment comparison across offline Home Assistant CSV exports containing between {MIN_SENSORS} and {MAX_SENSORS} <code>sensor.*_movement_score</code> entities and one <code>input_select.*csi_training_location</code> helper.</p>
+<p>CSI Lab (v{APP_VERSION}) supports exploratory data-quality review, signal visualization, descriptive statistical inspection, and cross-experiment comparison across offline Home Assistant CSV exports containing between {MIN_SENSORS} and {MAX_SENSORS} <code>sensor.*_movement_score</code> entities and one <code>input_select.*csi_training_location</code> helper.</p>
 <p class="note">CSI Lab does <strong>not</strong> perform live monitoring, automated location prediction, occupancy inference, participant identification, machine learning, raw CSI collection, or respiratory estimation.</p>
 </section>
 <section class="panel"><h2>Statistical Methodology</h2>

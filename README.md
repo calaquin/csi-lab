@@ -1,6 +1,6 @@
 # CSI Lab
 
-Local, consent-based experiment review for ESPectre movement scores exported from Home Assistant. Version 0.1.0 is an offline prototype. It does not predict a person's location, poll Home Assistant, collect live CSI, infer occupancy or estimate respiration.
+Local, consent-based experiment review for ESPectre movement scores exported from Home Assistant. Version 0.2.0 is an offline prototype. It does not poll Home Assistant, collect live CSI, perform automated location inference, predict a person's location, infer occupancy, or estimate respiration.
 
 ## Import a recording
 
@@ -21,14 +21,21 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 
 ## Docker / Portainer deployment
 
-1. Copy the source to a directory on your Docker host, then run `docker build -t csi-lab:0.1.0 .` from that directory. Build on the actual target host to obtain the correct architecture.
+1. Copy the source to a directory on your Docker host, then run `docker build -t csi-lab:0.2.0 .` from that directory. Build on the actual target host to obtain the correct architecture.
 2. In Portainer, select that environment, go to **Stacks → Add stack**, name the stack `csi-lab`, paste `compose.yaml` into the web editor and deploy. Alternatively run `docker compose up -d` in the source directory. Both use the locally built image.
 3. The default binding is host loopback, port 8796. From your workstation run `ssh -N -L 8796:127.0.0.1:8796 USER@DOCKER_HOST` and open `http://127.0.0.1:8796`. Leave the SSH session running while using the app. If 8796 is in use, choose another host and/or local port.
 4. Import your CSV from the browser. The app has no external assets, telemetry or API tokens. The SQLite file lives in the named Docker volume. The health endpoint is `/health`.
 
 ## Security and limitations
 
-This early prototype has no application authentication. **Do not publish its port to the LAN or Internet or place it behind an unauthenticated reverse proxy.** Use the loopback binding and SSH tunnel. For future mobile access, add authenticated HTTPS first. The UI includes a server-generated CSRF token for modifying requests. It runs with one worker because the token is process-local. SQLite deletion removes records from the active database but is not guaranteed secure erasure; manage backups and the volume separately. There is no live monitoring, classification or external service integration in this release. No real user data is included with the source.
+This prototype has no application authentication. **Do not publish its port to the LAN or Internet or place it behind an unauthenticated reverse proxy.** Use the loopback binding and SSH tunnel. For future mobile access, add authenticated HTTPS first. The UI includes a server-generated CSRF token for modifying requests. It runs with one worker because the token is process-local. SQLite deletion removes records from the active database but is not guaranteed secure erasure; manage backups and the volume separately.
+
+Remaining analytical and functional limitations:
+- **Event-weighted state-change statistics**: Home Assistant exports record state changes rather than fixed-rate samples; metrics summarize recorded state-change events, not time-weighted integrals of a continuous signal.
+- **Experimental independence**: Non-overlapping timestamps or repeated visits within one export do not establish experimental independence; CSI Lab reports overlap warnings and coverage diagnostics without certifying independence.
+- **No live Home Assistant integration**: Exports are imported manually offline via CSV; CSI Lab never polls or connects to Home Assistant.
+- **No automated location inference**: Manual location labels are treated as experimental annotations; no classification, prediction, occupancy inference, or respiratory estimation is implemented.
+- **No real user data**: No personal recordings or device identifiers are included with the source.
 
 ## Local development
 
@@ -43,8 +50,8 @@ Install `pytest` and `httpx` for development tests, then run `python -m pytest -
 
 ## Roadmap
 
-- 0.1: CSV import, experiment library, data quality and label coverage, deletion.
-- 0.2: Offline comparative charts, documented label quality and independent-session checks, experimental repeatability reports.
-- Later: authenticated local access, explicitly initiated and stopped recording sessions, consent controls, and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned for this prototype.
+- **v0.1 (`v0.1.0`)**: CSV import, experiment library, data quality and label coverage, deletion.
+- **v0.2 (`v0.2.0`)**: Interactive signal timeline, descriptive signal analysis, tabbed experiment workspace, cross-experiment comparison, and variable sensor count support (1–16 sensors).
+- **v0.3 (next planned milestone)**: Authenticated local access, explicitly initiated and stopped recording sessions, participant consent controls, and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
 
 MIT license. See LICENSE.
