@@ -220,8 +220,46 @@ def db():
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA foreign_keys = ON')
+    if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
+        conn.close()
+        raise RuntimeError('SQLite foreign key enforcement is required but could not be enabled.')
     conn.executescript(SCHEMA)
     return conn
+
+
+def delete_experiment(conn, sid):
+    """Atomically remove an experiment, its provenance, and any associated HA recording rows."""
+    sess = conn.execute('SELECT id, digest FROM sessions WHERE id = ?', (sid,)).fetchone()
+    if not sess:
+        return False
+    meta = conn.execute('SELECT recording_uid FROM session_metadata WHERE session_id = ?', (sid,)).fetchone()
+    rec_uids = set()
+    if meta and meta['recording_uid']:
+        rec_uids.add(meta['recording_uid'])
+    if isinstance(sess['digest'], str) and sess['digest'].startswith('ha-recording:'):
+        rec_uids.add(sess['digest'].split('ha-recording:', 1)[1])
+
+    rec_ids = {
+        r['id']
+        for r in conn.execute('SELECT id FROM ha_recordings WHERE finalized_session_id = ?', (sid,)).fetchall()
+    }
+    for uid in rec_uids:
+        for r in conn.execute(
+            'SELECT id FROM ha_recordings WHERE recording_uid = ? AND (status = ? OR finalized_session_id = ?)',
+            (uid, STATE_SAVED, sid),
+        ).fetchall():
+            rec_ids.add(r['id'])
+
+    for rid in rec_ids:
+        conn.execute('DELETE FROM ha_recording_samples WHERE recording_id = ?', (rid,))
+        conn.execute('DELETE FROM ha_recording_labels WHERE recording_id = ?', (rid,))
+        conn.execute('DELETE FROM ha_recordings WHERE id = ?', (rid,))
+
+    conn.execute('DELETE FROM samples WHERE session_id = ?', (sid,))
+    conn.execute('DELETE FROM labels WHERE session_id = ?', (sid,))
+    conn.execute('DELETE FROM session_metadata WHERE session_id = ?', (sid,))
+    conn.execute('DELETE FROM sessions WHERE id = ?', (sid,))
+    return True
 
 
 def persist_experiment(
@@ -818,25 +856,25 @@ def connections_page():
 @app.post('/connections/test')
 async def connections_test(token: str = Form(...)):
     csrf(token)
-    if recording_manager.is_active_operation():
-        return page(
-            'Recording in progress',
-            '<h1>Recording in progress</h1>'
-            '<p>Cannot run a connection test while an experimental recording is active. Stop the active recording first.</p>'
-            '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
-            status=409,
-            active_nav='connections',
-        )
     if not _HA_TEST_GUARD.acquire(blocking=False):
         return page(
             'Connection test in progress',
             '<h1>Connection test already in progress</h1>'
-            '<p>A Home Assistant connection test is currently running. Wait for it to complete and reload Connections.</p>'
+            '<p>A Home Assistant connection test or discovery request is currently running. Wait for it to complete and reload Connections.</p>'
             '<p><a href="/connections">← Return to Connections</a></p>',
             status=429,
             active_nav='connections',
         )
     try:
+        if recording_manager.is_active_operation():
+            return page(
+                'Recording in progress',
+                '<h1>Recording in progress</h1>'
+                '<p>Cannot run a connection test while an experimental recording is active. Stop the active recording first.</p>'
+                '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+                status=409,
+                active_nav='connections',
+            )
         result = await test_ha_connection()
         global _LAST_HA_TEST_RESULT
         _LAST_HA_TEST_RESULT = result
@@ -848,15 +886,6 @@ async def connections_test(token: str = Form(...)):
 @app.post('/connections/discover')
 async def connections_discover(token: str = Form(...)):
     csrf(token)
-    if recording_manager.is_active_operation():
-        return page(
-            'Recording in progress',
-            '<h1>Recording in progress</h1>'
-            '<p>Cannot run sensor discovery while an experimental recording is active. Stop the active recording first.</p>'
-            '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
-            status=409,
-            active_nav='connections',
-        )
     if not _HA_TEST_GUARD.acquire(blocking=False):
         return page(
             'Home Assistant operation in progress',
@@ -867,6 +896,15 @@ async def connections_discover(token: str = Form(...)):
             active_nav='connections',
         )
     try:
+        if recording_manager.is_active_operation():
+            return page(
+                'Recording in progress',
+                '<h1>Recording in progress</h1>'
+                '<p>Cannot run sensor discovery while an experimental recording is active. Stop the active recording first.</p>'
+                '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+                status=409,
+                active_nav='connections',
+            )
         result = await discover_ha_entities()
         global _LAST_HA_DISCOVERY, _LAST_HA_DISCOVERY_STATUS
         _LAST_HA_DISCOVERY_STATUS = {
@@ -887,119 +925,143 @@ async def connections_discover(token: str = Form(...)):
 async def connections_config_save(request: Request):
     form = await request.form()
     csrf(str(form.get('token', '')))
-    if recording_manager.is_active_operation():
+    if not _HA_TEST_GUARD.acquire(blocking=False):
         return page(
-            'Recording in progress',
-            '<h1>Recording in progress</h1>'
-            '<p>Cannot modify saved Home Assistant sensor configuration while an experimental recording is active.</p>'
-            '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+            'Home Assistant operation in progress',
+            '<h1>Home Assistant operation in progress</h1>'
+            '<p>Cannot modify saved configuration while another Home Assistant operation is starting or running.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
             status=409,
             active_nav='connections',
         )
+    try:
+        if recording_manager.is_active_operation():
+            return page(
+                'Recording in progress',
+                '<h1>Recording in progress</h1>'
+                '<p>Cannot modify saved Home Assistant sensor configuration while an experimental recording is active.</p>'
+                '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+                status=409,
+                active_nav='connections',
+            )
 
-    cfg = inspect_ha_config()
-    if not cfg['configured'] or not cfg['ws_endpoint']:
-        return page(
-            'Configuration rejected',
-            '<h1>Configuration rejected</h1>'
-            '<p>Home Assistant connection configuration must be valid before saving sensor selections.</p>'
-            '<p><a href="/connections">← Return to Connections</a></p>',
-            status=400,
-            active_nav='connections',
-        )
+        cfg = inspect_ha_config()
+        if not cfg['configured'] or not cfg['ws_endpoint']:
+            return page(
+                'Configuration rejected',
+                '<h1>Configuration rejected</h1>'
+                '<p>Home Assistant connection configuration must be valid before saving sensor selections.</p>'
+                '<p><a href="/connections">← Return to Connections</a></p>',
+                status=400,
+                active_nav='connections',
+            )
 
-    discovery = _LAST_HA_DISCOVERY
-    if discovery is None or not discovery.get('ok') or discovery.get('config_fingerprint') != cfg['config_fingerprint']:
-        return page(
-            'Discovery required',
-            '<h1>Discovery snapshot required</h1>'
-            '<p>Run sensor discovery for the current Home Assistant configuration before saving selections.</p>'
-            '<p><a href="/connections">← Return to Connections</a></p>',
-            status=400,
-            active_nav='connections',
-        )
+        discovery = _LAST_HA_DISCOVERY
+        if discovery is None or not discovery.get('ok') or discovery.get('config_fingerprint') != cfg['config_fingerprint']:
+            return page(
+                'Discovery required',
+                '<h1>Discovery snapshot required</h1>'
+                '<p>Run sensor discovery for the current Home Assistant configuration before saving selections.</p>'
+                '<p><a href="/connections">← Return to Connections</a></p>',
+                status=400,
+                active_nav='connections',
+            )
 
-    raw_sensors = [str(v).strip() for v in form.getlist('sensors') if str(v).strip()]
-    if len(raw_sensors) != len(set(raw_sensors)):
-        return page(
-            'Invalid sensor selection',
-            '<h1>Invalid sensor selection</h1>'
-            '<p>Duplicate movement-score entity IDs are not permitted.</p>'
-            '<p><a href="/connections">← Return to Connections</a></p>',
-            status=400,
-            active_nav='connections',
-        )
-    if len(raw_sensors) < MIN_SENSORS or len(raw_sensors) > MAX_SENSORS:
-        return page(
-            'Invalid sensor selection',
-            f'<h1>Invalid sensor selection</h1>'
-            f'<p>Select between {MIN_SENSORS} and {MAX_SENSORS} movement-score sensors (received {len(raw_sensors)}).</p>'
-            f'<p><a href="/connections">← Return to Connections</a></p>',
-            status=400,
-            active_nav='connections',
-        )
-
-    discovered_sensors = {s['entity_id'] for s in discovery['sensors']}
-    for eid in raw_sensors:
-        if not is_movement_score_entity(eid) or eid not in discovered_sensors:
+        raw_sensors = [str(v).strip() for v in form.getlist('sensors') if str(v).strip()]
+        if len(raw_sensors) != len(set(raw_sensors)):
+            return page(
+                'Invalid sensor selection',
+                '<h1>Invalid sensor selection</h1>'
+                '<p>Duplicate movement-score entity IDs are not permitted.</p>'
+                '<p><a href="/connections">← Return to Connections</a></p>',
+                status=400,
+                active_nav='connections',
+            )
+        if len(raw_sensors) < MIN_SENSORS or len(raw_sensors) > MAX_SENSORS:
             return page(
                 'Invalid sensor selection',
                 f'<h1>Invalid sensor selection</h1>'
-                f'<p>Selected sensor <code>{esc(eid)}</code> is not an eligible sensor in the current discovery snapshot.</p>'
+                f'<p>Select between {MIN_SENSORS} and {MAX_SENSORS} movement-score sensors (received {len(raw_sensors)}).</p>'
                 f'<p><a href="/connections">← Return to Connections</a></p>',
                 status=400,
                 active_nav='connections',
             )
 
-    label_entity = str(form.get('label_entity', '')).strip()
-    discovered_helpers = {h['entity_id'] for h in discovery['helpers']}
-    if not label_entity or not is_training_location_entity(label_entity) or label_entity not in discovered_helpers:
-        return page(
-            'Invalid helper selection',
-            '<h1>Invalid training-location helper</h1>'
-            '<p>Select exactly one eligible <code>input_select.*csi_training_location</code> helper from the current discovery snapshot.</p>'
-            '<p><a href="/connections">← Return to Connections</a></p>',
-            status=400,
-            active_nav='connections',
-        )
+        discovered_sensors = {s['entity_id'] for s in discovery['sensors']}
+        for eid in raw_sensors:
+            if not is_movement_score_entity(eid) or eid not in discovered_sensors:
+                return page(
+                    'Invalid sensor selection',
+                    f'<h1>Invalid sensor selection</h1>'
+                    f'<p>Selected sensor <code>{esc(eid)}</code> is not an eligible sensor in the current discovery snapshot.</p>'
+                    f'<p><a href="/connections">← Return to Connections</a></p>',
+                    status=400,
+                    active_nav='connections',
+                )
 
-    sorted_sensors = sorted(raw_sensors)
-    now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-    with closing(db()) as conn, conn:
-        existing = conn.execute('SELECT created_at FROM ha_sensor_config WHERE id = 1').fetchone()
-        created_at = existing['created_at'] if existing else now_str
-        conn.execute(
-            'INSERT INTO ha_sensor_config(id, schema_version, connection_identity, label_entity, sensor_entities_json, created_at, updated_at) '
-            'VALUES(1, ?, ?, ?, ?, ?, ?) '
-            'ON CONFLICT(id) DO UPDATE SET '
-            'schema_version=excluded.schema_version, '
-            'connection_identity=excluded.connection_identity, '
-            'label_entity=excluded.label_entity, '
-            'sensor_entities_json=excluded.sensor_entities_json, '
-            'updated_at=excluded.updated_at',
-            (1, cfg['ws_endpoint'], label_entity, json.dumps(sorted_sensors), created_at, now_str),
-        )
-    global _LAST_HA_CONFIG_NOTICE
-    _LAST_HA_CONFIG_NOTICE = f'Saved {len(sorted_sensors)} movement-score sensor(s) and helper {label_entity}.'
+        label_entity = str(form.get('label_entity', '')).strip()
+        discovered_helpers = {h['entity_id'] for h in discovery['helpers']}
+        if not label_entity or not is_training_location_entity(label_entity) or label_entity not in discovered_helpers:
+            return page(
+                'Invalid helper selection',
+                '<h1>Invalid training-location helper</h1>'
+                '<p>Select exactly one eligible <code>input_select.*csi_training_location</code> helper from the current discovery snapshot.</p>'
+                '<p><a href="/connections">← Return to Connections</a></p>',
+                status=400,
+                active_nav='connections',
+            )
+
+        sorted_sensors = sorted(raw_sensors)
+        now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        with closing(db()) as conn, conn:
+            existing = conn.execute('SELECT created_at FROM ha_sensor_config WHERE id = 1').fetchone()
+            created_at = existing['created_at'] if existing else now_str
+            conn.execute(
+                'INSERT INTO ha_sensor_config(id, schema_version, connection_identity, label_entity, sensor_entities_json, created_at, updated_at) '
+                'VALUES(1, ?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(id) DO UPDATE SET '
+                'schema_version=excluded.schema_version, '
+                'connection_identity=excluded.connection_identity, '
+                'label_entity=excluded.label_entity, '
+                'sensor_entities_json=excluded.sensor_entities_json, '
+                'updated_at=excluded.updated_at',
+                (1, cfg['ws_endpoint'], label_entity, json.dumps(sorted_sensors), created_at, now_str),
+            )
+        global _LAST_HA_CONFIG_NOTICE
+        _LAST_HA_CONFIG_NOTICE = f'Saved {len(sorted_sensors)} movement-score sensor(s) and helper {label_entity}.'
+    finally:
+        _HA_TEST_GUARD.release()
     return RedirectResponse('/connections', status_code=303)
 
 
 @app.post('/connections/config/clear')
 def connections_config_clear(token: str = Form(...)):
     csrf(token)
-    if recording_manager.is_active_operation():
+    if not _HA_TEST_GUARD.acquire(blocking=False):
         return page(
-            'Recording in progress',
-            '<h1>Recording in progress</h1>'
-            '<p>Cannot clear saved Home Assistant sensor configuration while an experimental recording is active.</p>'
-            '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+            'Home Assistant operation in progress',
+            '<h1>Home Assistant operation in progress</h1>'
+            '<p>Cannot clear saved configuration while another Home Assistant operation is starting or running.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
             status=409,
             active_nav='connections',
         )
-    with closing(db()) as conn, conn:
-        conn.execute('DELETE FROM ha_sensor_config WHERE id = 1')
-    global _LAST_HA_CONFIG_NOTICE
-    _LAST_HA_CONFIG_NOTICE = 'Cleared saved Home Assistant sensor configuration. Imported experiments and sensor aliases were preserved.'
+    try:
+        if recording_manager.is_active_operation():
+            return page(
+                'Recording in progress',
+                '<h1>Recording in progress</h1>'
+                '<p>Cannot clear saved Home Assistant sensor configuration while an experimental recording is active.</p>'
+                '<p><a href="/record">Open Record workspace</a> · <a href="/connections">← Return to Connections</a></p>',
+                status=409,
+                active_nav='connections',
+            )
+        with closing(db()) as conn, conn:
+            conn.execute('DELETE FROM ha_sensor_config WHERE id = 1')
+        global _LAST_HA_CONFIG_NOTICE
+        _LAST_HA_CONFIG_NOTICE = 'Cleared saved Home Assistant sensor configuration. Imported experiments and sensor aliases were preserved.'
+    finally:
+        _HA_TEST_GUARD.release()
     return RedirectResponse('/connections', status_code=303)
 
 
@@ -1018,6 +1080,12 @@ def _render_record_page_html(status_data, ha_cfg, saved_cfg, aliases):
     if ha_cfg.get('plaintext_warning'):
         warnings.append(
             f'<div class="diag-item warn"><span class="badge warn">Plaintext warning</span>{esc(ha_cfg["plaintext_warning"])}</div>'
+        )
+    for amb in recording_manager.get_ambiguous_drafts():
+        warnings.append(
+            f'<div class="diag-item warn"><span class="badge warn">Review draft #{amb["recording_id"]}</span>'
+            f'Retained draft <strong>{esc(amb["name"])}</strong> (status <code>{esc(amb["status"])}</code>) '
+            f'for operator review without deleting data: {esc(amb["reason"])}</div>'
         )
 
     if st in ACTIVE_RECORDING_STATES:
@@ -1060,31 +1128,53 @@ def _render_record_page_html(status_data, ha_cfg, saved_cfg, aliases):
     elif st in PENDING_DRAFT_STATES:
         sensors = status_data['sensors']
         counts = status_data['per_sensor_counts']
-        empty_sensors = [e for e in sensors if counts.get(e, 0) == 0]
+        empty_sensors = status_data.get('missing_sensors') or [e for e in sensors if counts.get(e, 0) == 0]
+        finalizable = bool(status_data['sample_count'] > 0 and not empty_sensors)
         sensor_rows = ''.join(
             f'<tr><td><strong>{esc(aliases.get(e) or e)}</strong><br><code>{esc(e)}</code></td>'
-            f'<td class="num">{counts.get(e, 0):,}</td></tr>'
+            f'<td class="num">{counts.get(e, 0):,}</td>'
+            f'<td>{"<span class=" + chr(34) + "badge err" + chr(34) + ">Missing (0)</span>" if counts.get(e, 0) == 0 else "<span class=" + chr(34) + "badge ok" + chr(34) + ">Present</span>"}</td></tr>'
             for e in sensors
         )
         draft_banners = []
+        cat_label = status_data.get('stop_category_label') or ('Interrupted recording' if st == STATE_INTERRUPTED else 'Stopped')
         if st == STATE_INTERRUPTED:
             draft_banners.append(
-                f'<div class="diag-item warn"><span class="badge warn">Interrupted</span>'
+                f'<div class="diag-item warn"><span class="badge warn">{esc(cat_label)}</span>'
                 f'{esc(status_data["error_message"] or status_data["stop_reason_text"] or "Recording was interrupted.")} '
-                f'Collection may be incomplete; committed measurements up to the last transaction batch were preserved.</div>'
+                f'Collection is not resumed or backfilled automatically. Committed rows in SQLite are preserved; '
+                f'if termination was abrupt, up to one uncommitted in-memory batch (up to 25 events / 0.5s) may not have been persisted.</div>'
             )
+            if status_data.get('duration_uncertain'):
+                draft_banners.append(
+                    '<div class="diag-item warn"><span class="badge warn">Timing uncertainty</span>'
+                    'The restart-detection timestamp reflects when CSI Lab restarted and detected the unfinished draft, '
+                    'not the exact moment collection stopped. Recorded duration is an upper bound up to restart detection; '
+                    'refer to the last committed measurement/label timestamp below.</div>'
+                )
         elif status_data.get('stop_reason') in {'duration_limit_reached', 'row_limit_reached'}:
             draft_banners.append(
-                f'<div class="diag-item warn"><span class="badge warn">Limit reached</span>'
+                f'<div class="diag-item warn"><span class="badge warn">{esc(cat_label)}</span>'
                 f'{esc(status_data["stop_reason_text"])}</div>'
             )
-        if status_data['sample_count'] == 0 or empty_sensors:
+        else:
+            draft_banners.append(
+                f'<div class="diag-item ok"><span class="badge ok">{esc(cat_label)}</span>'
+                f'{esc(status_data["stop_reason_text"] or "Recording stopped cleanly.")}</div>'
+            )
+        if not finalizable:
             missing_txt = ', '.join(f'<code>{esc(e)}</code>' for e in empty_sensors)
             draft_banners.append(
                 f'<div class="diag-item err"><span class="badge err">Cannot finalize</span>'
-                f'One or more selected sensors recorded 0 measurements ({missing_txt or "none"}). '
-                f'CSI Lab will not fabricate placeholder samples or silently drop selected sensor identities. '
-                f'Discard this incomplete draft when ready.</div>'
+                f'One or more selected sensors recorded 0 committed measurements ({missing_txt or "none"}). '
+                f'CSI Lab refuses to fabricate placeholder samples or silently drop selected sensor identities. '
+                f'This draft is retained until you explicitly discard it.</div>'
+            )
+        else:
+            draft_banners.append(
+                '<div class="diag-item ok"><span class="badge ok">Eligible to save</span>'
+                'All selected sensors recorded at least 1 committed measurement. Saving promotes this draft '
+                'to the authoritative experiment library and removes temporary draft copies atomically.</div>'
             )
         if status_data['label_count'] == 0:
             draft_banners.append(
@@ -1094,31 +1184,42 @@ def _render_record_page_html(status_data, ha_cfg, saved_cfg, aliases):
         elif status_data.get('current_label') and status_data['current_label'].casefold() not in INACTIVE:
             draft_banners.append(
                 f'<div class="diag-item warn"><span class="badge warn">Unfinished active label</span>'
-                f'The final label "{esc(status_data["current_label"])}" remained active at stop time and is not automatically closed.</div>'
+                f'The final label "{esc(status_data["current_label"])}" remained active when collection stopped or was interrupted and is not automatically closed.</div>'
             )
-        save_disabled = ' disabled' if (status_data['sample_count'] == 0 or empty_sensors) else ''
+        save_disabled = '' if finalizable else ' disabled'
         rid = status_data['recording_id']
         badge_cls = 'warn' if st == STATE_INTERRUPTED else 'ok'
+        stop_label = 'Restart detected at' if status_data.get('duration_uncertain') else 'Stopped at'
+        dur_suffix = ' (upper bound to restart detection)' if status_data.get('duration_uncertain') else ''
+        final_badge = '<span class="badge ok">Eligible</span>' if finalizable else '<span class="badge err">Not eligible</span>'
+        missing_summary = ', '.join(f'<code>{esc(e)}</code>' for e in empty_sensors) if empty_sensors else 'None'
         panel_html = f'''
 <section class="panel" id="rec-summary-panel">
-  <div class="section-hdr"><h2>Recording draft awaiting review: {esc(status_data["name"])}</h2><span class="badge {badge_cls}">{esc(st)}</span></div>
+  <div class="section-hdr"><h2>Recording draft awaiting review: {esc(status_data["name"])}</h2><span class="badge {badge_cls}">{esc(cat_label)}</span></div>
   <div class="diag-list">{"".join(draft_banners)}</div>
   <div class="metrics">
-    <div class="metric"><span class="muted">Duration</span><strong>{_fmt_duration_hms(status_data["elapsed_s"])}</strong></div>
-    <div class="metric"><span class="muted">Measurements</span><strong>{status_data["sample_count"]:,}</strong></div>
+    <div class="metric"><span class="muted">Duration{esc(dur_suffix)}</span><strong>{_fmt_duration_hms(status_data["elapsed_s"])}</strong></div>
+    <div class="metric"><span class="muted">Committed measurements</span><strong>{status_data["sample_count"]:,}</strong></div>
     <div class="metric"><span class="muted">Label changes</span><strong>{status_data["label_count"]:,}</strong></div>
     <div class="metric"><span class="muted">Last label</span><strong>{esc(status_data["current_label"] or "—")}</strong></div>
   </div>
-  <p class="muted"><small>
-    Started: {esc(status_data["started_at"] or "—")} · Stopped: {esc(status_data["stopped_at"] or "—")} ·
-    Reason: {esc(status_data["stop_reason_text"] or "—")}<br>
-    Helper: <code>{esc(status_data["label_entity"])}</code> ·
-    Invalid: {status_data["invalid_events"]} · Unavailable: {status_data["unavailable_events"]} ·
-    Duplicate: {status_data["duplicate_events"]} · Out-of-order: {status_data["out_of_order_events"]} · Ignored: {status_data["ignored_events"]}
-  </small></p>
   <div class="scroll">
     <table>
-      <thead><tr><th>Selected sensor</th><th class="num">Recorded measurements</th></tr></thead>
+      <tbody>
+        <tr><th>Status classification</th><td>{esc(cat_label)} ({esc(status_data["stop_reason_text"] or "—")})</td></tr>
+        <tr><th>Started at</th><td>{esc(status_data["started_at"] or "—")}</td></tr>
+        <tr><th>Last committed measurement/label</th><td>{esc(status_data.get("last_committed_at") or "—")}</td></tr>
+        <tr><th>{stop_label}</th><td>{esc(status_data["stopped_at"] or "—")}</td></tr>
+        <tr><th>Training-location helper</th><td><code>{esc(status_data["label_entity"])}</code></td></tr>
+        <tr><th>Missing sensor streams</th><td>{missing_summary}</td></tr>
+        <tr><th>Finalization requirements</th><td>{final_badge} (1–{MAX_SENSORS} selected sensors, each with ≥ 1 measurement)</td></tr>
+        <tr><th>Event quality counters</th><td>Invalid: {status_data["invalid_events"]} · Unavailable: {status_data["unavailable_events"]} · Duplicate: {status_data["duplicate_events"]} · Out-of-order: {status_data["out_of_order_events"]} · Ignored: {status_data["ignored_events"]}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Selected sensor</th><th class="num">Committed measurements</th><th>Stream status</th></tr></thead>
       <tbody>{sensor_rows}</tbody>
     </table>
   </div>
@@ -1130,7 +1231,7 @@ def _render_record_page_html(status_data, ha_cfg, saved_cfg, aliases):
   </div>
   <section class="panel">
     <h3>Discard recording draft</h3>
-    <p class="muted">Discarding deletes only this temporary recording draft and preserves all finalized experiments, sensor aliases, and saved Home Assistant configuration.</p>
+    <p class="muted">Discarding permanently deletes only this temporary recording draft and preserves all finalized experiments, sensor aliases, and saved Home Assistant configuration.</p>
     <form id="rec-discard-form" action="/record/{rid}/discard" method="post">
       <input type="hidden" name="token" value="{CSRF}">
       <label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm permanent deletion of this recording draft.</label>
@@ -1312,7 +1413,7 @@ def about():
 <li>All imported measurements, labels, and optional sensor aliases are stored locally in SQLite with zero external requests, CDNs, or telemetry.</li>
 <li>Explicit consent confirmation is required on import. Duplicate byte-identical CSVs redirect to their existing experiment.</li>
 <li>Optional sensor aliases in <code>sensor_aliases</code> are keyed globally by canonical <code>entity_id</code> and retained independently when individual experiments are deleted; clear an alias and save to remove it.</li>
-<li>Deleting an experiment removes its rows from the active SQLite database (<code>ON DELETE CASCADE</code>) but is not guaranteed secure erasure from filesystem snapshots or backups.</li>
+<li>Deleting an experiment removes its finalized measurements, labels, provenance metadata, and any associated Home Assistant recording draft or lifecycle rows from the active SQLite database atomically, but is not guaranteed physical erasure from SQLite free pages, filesystem snapshots, or backups.</li>
 </ul>
 </section>
 <section class="panel"><h2>Open-Source License</h2>
@@ -2044,7 +2145,7 @@ def session(sid: int, tab: str = 'overview'):
         f'<p class="muted">Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to {node_fallback_range}.</p>'
         f'<form action="/sessions/{sid}/aliases" method="post"><input type="hidden" name="token" value="{CSRF}"><div class="alias-grid">{alias_fields}</div><button type="submit">Save aliases</button></form></section>'
         f'<section class="panel"><h2>Data retention</h2>'
-        f'<p class="muted">Imported measurements and labels are stored locally in SQLite without keeping the original CSV file. Deleting an experiment removes its rows from the active SQLite database (<code>ON DELETE CASCADE</code>), while canonical sensor aliases in <code>sensor_aliases</code> persist unless cleared above. SQLite deletion is not guaranteed secure erasure from filesystem snapshots or volume backups.</p></section>'
+        f'<p class="muted">Measurements and labels are stored locally in SQLite without keeping raw CSV files or duplicate draft copies after finalization. Deleting an experiment logically removes its rows, provenance metadata, and any associated recording rows from the active SQLite database atomically, while canonical sensor aliases in <code>sensor_aliases</code> and saved Home Assistant configuration persist. Logical SQLite deletion does not guarantee physical erasure (SQLite free pages, backups, or filesystem snapshots may retain previously deleted bytes).</p></section>'
         f'<section class="panel"><h2>Delete experiment</h2><p>Remove this experiment and its stored measurements and labels from the active database.</p><form action="/sessions/{sid}/delete" method="post"><input type="hidden" name="token" value="{CSRF}"><label class="check"><input type="checkbox" name="confirm" value="yes" required> Confirm deletion</label><button class="danger">Delete experiment</button></form></section>'
     )
 
@@ -2091,5 +2192,6 @@ def delete(sid: int, token: str = Form(...), confirm: str = Form('')):
     if confirm != 'yes':
         raise HTTPException(400, 'Deletion must be confirmed.')
     with closing(db()) as conn, conn:
-        conn.execute('DELETE FROM sessions WHERE id=?', (sid,))
+        delete_experiment(conn, sid)
+    recording_manager.clear_saved_outcome_for_session(sid)
     return RedirectResponse('/', status_code=303)

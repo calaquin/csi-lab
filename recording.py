@@ -141,6 +141,33 @@ def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
 
 
+def _fmt_utc_ts(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    dt = datetime.fromtimestamp(ts, timezone.utc)
+    if dt.microsecond:
+        return dt.strftime('%Y-%m-%d %H:%M:%S.%f').rstrip('0').rstrip('.') + ' UTC'
+    return dt.strftime('%Y-%m-%d %H:%M:%S UTC')
+
+
+def _stop_reason_category(status: str, reason: str | None) -> tuple[str, str]:
+    if reason == 'manual_stop':
+        return 'normal', 'Normally stopped'
+    if reason in {'duration_limit_reached', 'row_limit_reached'}:
+        return 'limit', 'Stopped by resource limit'
+    if reason == 'connection_lost':
+        return 'network', 'Interrupted by network loss'
+    if reason == 'application_restart':
+        return 'restart', 'Interrupted by application restart'
+    if reason in {'helper_unavailable', 'helper_invalid'}:
+        return 'helper', 'Interrupted by invalid or unavailable location helper'
+    if reason in {'database_error', 'protocol_error', 'application_shutdown'}:
+        return 'error', 'Interrupted by persistence, protocol, or shutdown event'
+    if status == STATE_INTERRUPTED:
+        return 'error', 'Interrupted recording'
+    return 'normal', 'Normally stopped'
+
+
 def _stop_reason_description(reason: str | None) -> str:
     mapping = {
         'manual_stop': 'Stopped manually by operator.',
@@ -208,11 +235,23 @@ class RecordingManager:
         self._preflight_error: str | None = None
         self._requested_stop_reason: str | None = None
         self._last_outcome: dict[str, Any] | None = None
+        self._ambiguous_drafts: list[dict[str, Any]] = []
 
     def is_active_operation(self) -> bool:
         """Return True while a recording worker is starting, recording, or stopping."""
         with self._lock:
             return self._active is not None and self._active['status'] in ACTIVE_RECORDING_STATES
+
+    def get_ambiguous_drafts(self) -> list[dict[str, Any]]:
+        """Return any saved recording drafts whose redundant rows could not be safely reconciled."""
+        with self._lock:
+            return [dict(item) for item in self._ambiguous_drafts]
+
+    def clear_saved_outcome_for_session(self, session_id: int) -> None:
+        """Clear cached saved-outcome banner if its finalized experiment was deleted."""
+        with self._lock:
+            if self._last_outcome is not None and self._last_outcome.get('finalized_session_id') == session_id:
+                self._last_outcome = None
 
     def reset_in_memory_state(self) -> None:
         """Clear process-local state after ensuring any active worker is stopped (for tests)."""
@@ -220,11 +259,88 @@ class RecordingManager:
         with self._lock:
             self._active = None
             self._last_outcome = None
+            self._ambiguous_drafts = []
             self._preflight_error = None
             self._requested_stop_reason = None
 
+    def _reconcile_saved_drafts_conn(self, conn: sqlite3.Connection) -> tuple[int, list[dict[str, Any]]]:
+        """Verify and remove redundant draft rows for previously finalized Phase 0.3C recordings.
+
+        Never removes rows for ambiguous or inconsistent records; reports them for operator review.
+        """
+        candidates = conn.execute(
+            'SELECT * FROM ha_recordings '
+            'WHERE (status = ? OR finalized_session_id IS NOT NULL) '
+            'AND (EXISTS (SELECT 1 FROM ha_recording_samples s WHERE s.recording_id = ha_recordings.id) '
+            '  OR EXISTS (SELECT 1 FROM ha_recording_labels l WHERE l.recording_id = ha_recordings.id))',
+            (STATE_SAVED,),
+        ).fetchall()
+
+        cleaned = 0
+        ambiguous: list[dict[str, Any]] = []
+        for rec in candidates:
+            rid = rec['id']
+            sid = rec['finalized_session_id']
+            reason: str | None = None
+            if rec['status'] != STATE_SAVED:
+                reason = f'Draft has status "{rec["status"]}" alongside finalized_session_id={sid}.'
+            elif sid is None:
+                reason = 'Saved recording has no finalized_session_id reference.'
+            else:
+                sess = conn.execute('SELECT id, digest, label_entity FROM sessions WHERE id = ?', (sid,)).fetchone()
+                expected_digest = f'ha-recording:{rec["recording_uid"]}'
+                if not sess:
+                    reason = f'Referenced finalized experiment #{sid} no longer exists.'
+                elif sess['digest'] != expected_digest or sess['label_entity'] != rec['label_entity']:
+                    reason = f'Referenced experiment #{sid} metadata does not match draft {rec["recording_uid"]}.'
+                else:
+                    draft_samples = dict(
+                        conn.execute(
+                            'SELECT entity, COUNT(*) FROM ha_recording_samples WHERE recording_id = ? GROUP BY entity',
+                            (rid,),
+                        ).fetchall()
+                    )
+                    fin_samples = dict(
+                        conn.execute(
+                            'SELECT entity, COUNT(*) FROM samples WHERE session_id = ? GROUP BY entity',
+                            (sid,),
+                        ).fetchall()
+                    )
+                    draft_labels = conn.execute(
+                        'SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = ?',
+                        (rid,),
+                    ).fetchone()[0]
+                    fin_labels = conn.execute(
+                        'SELECT COUNT(*) FROM labels WHERE session_id = ?',
+                        (sid,),
+                    ).fetchone()[0]
+                    if not fin_samples or draft_samples != fin_samples or draft_labels != fin_labels:
+                        reason = f'Draft measurement/label counts do not match finalized experiment #{sid}.'
+
+            if reason is None:
+                conn.execute('DELETE FROM ha_recording_samples WHERE recording_id = ?', (rid,))
+                conn.execute('DELETE FROM ha_recording_labels WHERE recording_id = ?', (rid,))
+                cleaned += 1
+            else:
+                ambiguous.append({
+                    'recording_id': rid,
+                    'name': rec['name'],
+                    'status': rec['status'],
+                    'finalized_session_id': sid,
+                    'reason': reason,
+                })
+        return cleaned, ambiguous
+
+    def reconcile_saved_drafts(self) -> tuple[int, list[dict[str, Any]]]:
+        """Run redundant-row reconciliation for saved recordings in an atomic transaction."""
+        with self._lock:
+            with closing(self._db_factory()) as conn, conn:
+                cleaned, ambiguous = self._reconcile_saved_drafts_conn(conn)
+            self._ambiguous_drafts = ambiguous
+            return cleaned, list(ambiguous)
+
     def reconcile_startup(self) -> int:
-        """Mark any unfinished in-flight DB recordings as interrupted without reconnecting."""
+        """Mark unfinished in-flight drafts interrupted and reconcile verified redundant saved rows."""
         now_str = _utc_now_str()
         now_ts = time.time()
         with self._lock:
@@ -250,10 +366,12 @@ class RecordingManager:
                         STATE_STOPPING,
                     ),
                 )
+                _, ambiguous = self._reconcile_saved_drafts_conn(conn)
+                self._ambiguous_drafts = ambiguous
                 return cur.rowcount
 
     def _reconcile_orphaned_active_rows_locked(self, conn: sqlite3.Connection) -> None:
-        """If no live worker thread exists, reconcile any stale starting/recording/stopping DB rows."""
+        """If no live worker thread exists, reconcile stale active rows and verify saved drafts."""
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
         now_str = _utc_now_str()
@@ -277,6 +395,8 @@ class RecordingManager:
                 STATE_STOPPING,
             ),
         )
+        _, ambiguous = self._reconcile_saved_drafts_conn(conn)
+        self._ambiguous_drafts = ambiguous
 
     def get_status(self) -> dict[str, Any]:
         """Return sanitized recording status from memory or SQLite with zero HA network activity."""
@@ -293,6 +413,16 @@ class RecordingManager:
                 else:
                     st['elapsed_s'] = 0.0
                 st.pop('mono_start', None)
+                if st['status'] in PENDING_DRAFT_STATES:
+                    missing = [e for e in st['sensors'] if st['per_sensor_counts'].get(e, 0) == 0]
+                    cat_code, cat_label = _stop_reason_category(st['status'], st.get('stop_reason'))
+                    st['missing_sensors'] = missing
+                    st['finalizable'] = bool(st['sample_count'] > 0 and not missing)
+                    st['stop_category'] = cat_code
+                    st['stop_category_label'] = cat_label
+                    st['duration_uncertain'] = st.get('stop_reason') == 'application_restart'
+                    st['last_committed_ts'] = st.get('last_committed_ts')
+                    st['last_committed_at'] = _fmt_utc_ts(st.get('last_committed_ts'))
                 return st
 
             with closing(self._db_factory()) as conn, conn:
@@ -332,6 +462,13 @@ class RecordingManager:
             'ignored_events': 0,
             'stop_reason': None,
             'stop_reason_text': None,
+            'stop_category': None,
+            'stop_category_label': None,
+            'duration_uncertain': False,
+            'last_committed_ts': None,
+            'last_committed_at': None,
+            'missing_sensors': [],
+            'finalizable': False,
             'error_message': None,
             'finalized_session_id': None,
         }
@@ -345,6 +482,7 @@ class RecordingManager:
         ):
             if cr['entity'] in counts:
                 counts[cr['entity']] = cr['cnt']
+        sample_total = sum(counts.values())
 
         last_label_row = conn.execute(
             'SELECT room FROM ha_recording_labels WHERE recording_id = ? ORDER BY id DESC LIMIT 1',
@@ -352,9 +490,23 @@ class RecordingManager:
         ).fetchone()
         current_label = last_label_row['room'] if last_label_row else None
 
+        max_sample_ts = conn.execute(
+            'SELECT MAX(ts) FROM ha_recording_samples WHERE recording_id = ?',
+            (row['id'],),
+        ).fetchone()[0]
+        max_label_ts = conn.execute(
+            'SELECT MAX(ts) FROM ha_recording_labels WHERE recording_id = ?',
+            (row['id'],),
+        ).fetchone()[0]
+        ts_candidates = [float(t) for t in (max_sample_ts, max_label_ts) if t is not None]
+        last_committed_ts = max(ts_candidates) if ts_candidates else None
+
         elapsed = 0.0
         if row['started_ts'] is not None and row['stopped_ts'] is not None:
             elapsed = round(max(0.0, row['stopped_ts'] - row['started_ts']), 1)
+
+        missing_sensors = [e for e in sensors if counts.get(e, 0) == 0]
+        cat_code, cat_label = _stop_reason_category(row['status'], row['stop_reason'])
 
         return {
             'recording_id': row['id'],
@@ -367,14 +519,19 @@ class RecordingManager:
             'consent_confirmed_at': row['consent_confirmed_at'],
             'started_at': row['started_at'],
             'stopped_at': row['stopped_at'],
+            'last_committed_ts': last_committed_ts,
+            'last_committed_at': _fmt_utc_ts(last_committed_ts),
             'elapsed_s': elapsed,
+            'duration_uncertain': row['stop_reason'] == 'application_restart',
             'max_duration_s': self.max_duration_seconds,
             'max_rows': self.max_rows,
-            'sample_count': row['sample_count'],
+            'sample_count': sample_total,
             'label_count': row['label_count'],
             'current_label': current_label,
             'per_sensor_counts': counts,
             'per_sensor_status': {e: 'stopped' for e in sensors},
+            'missing_sensors': missing_sensors,
+            'finalizable': bool(sample_total > 0 and not missing_sensors),
             'invalid_events': row['invalid_events'],
             'unavailable_events': row['unavailable_events'],
             'duplicate_events': row['duplicate_events'],
@@ -382,6 +539,8 @@ class RecordingManager:
             'ignored_events': row['ignored_events'],
             'stop_reason': row['stop_reason'],
             'stop_reason_text': _stop_reason_description(row['stop_reason']),
+            'stop_category': cat_code,
+            'stop_category_label': cat_label,
             'error_message': row['error_message'],
             'finalized_session_id': row['finalized_session_id'],
         }
@@ -569,6 +728,11 @@ class RecordingManager:
                     'ignored_events': 0,
                     'stop_reason': None,
                     'stop_reason_text': None,
+                    'stop_category': None,
+                    'stop_category_label': None,
+                    'duration_uncertain': False,
+                    'last_committed_ts': None,
+                    'last_committed_at': None,
                     'error_message': None,
                     'finalized_session_id': None,
                 }
@@ -634,16 +798,16 @@ class RecordingManager:
     def stop_recording(self, reason: str = 'manual_stop') -> dict[str, Any]:
         """Request stop for the active recording and wait boundedly for clean socket closure."""
         with self._lock:
-            if self._active is None or self._active['status'] not in ACTIVE_RECORDING_STATES:
-                return self.get_status()
-            stopped_ev = self._stopped_event
-            worker = self._worker_thread
+            need_stop = self._active is not None and self._active['status'] in ACTIVE_RECORDING_STATES
+            stopped_ev = self._stopped_event if need_stop else None
+            worker = self._worker_thread if need_stop else None
 
-        self._trigger_stop(reason)
-        if stopped_ev is not None:
-            stopped_ev.wait(timeout=self.stop_wait_seconds)
-        if worker is not None:
-            worker.join(timeout=self.stop_wait_seconds)
+        if need_stop:
+            self._trigger_stop(reason)
+            if stopped_ev is not None:
+                stopped_ev.wait(timeout=self.stop_wait_seconds)
+            if worker is not None:
+                worker.join(timeout=self.stop_wait_seconds)
         return self.get_status()
 
     def shutdown(self) -> None:
@@ -660,12 +824,22 @@ class RecordingManager:
                 worker.join(timeout=self.stop_wait_seconds)
 
     def save_recording(self, recording_id: int) -> int:
-        """Validate and atomically finalize a stopped/interrupted draft into the experiment library."""
+        """Validate and atomically finalize a stopped/interrupted draft into the experiment library.
+
+        Deletes redundant draft measurement and label rows inside the same atomic transaction
+        after finalized persistence succeeds, leaving only minimal lifecycle metadata.
+        """
         with self._lock:
             if self._active is not None and self._active['status'] in ACTIVE_RECORDING_STATES:
                 raise RecordingError('Stop the active recording before saving it as an experiment.', 409)
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._worker_thread.join(timeout=self.stop_wait_seconds)
+                if self._worker_thread.is_alive():
+                    raise RecordingError('Recording worker is still finishing shutdown; retry shortly.', 409)
+                self._worker_thread = None
 
             with closing(self._db_factory()) as conn, conn:
+                self._reconcile_orphaned_active_rows_locked(conn)
                 rec = conn.execute('SELECT * FROM ha_recordings WHERE id = ?', (recording_id,)).fetchone()
                 if not rec:
                     raise RecordingError('Recording draft not found.', 404)
@@ -742,7 +916,12 @@ class RecordingManager:
                 if upd.rowcount != 1:
                     raise RecordingError('Recording draft state changed concurrently during save.', 409)
 
+                # Remove redundant draft measurement and label rows atomically once finalization succeeds.
+                conn.execute('DELETE FROM ha_recording_samples WHERE recording_id = ?', (recording_id,))
+                conn.execute('DELETE FROM ha_recording_labels WHERE recording_id = ?', (recording_id,))
+
             self._active = None
+            cat_code, cat_label = _stop_reason_category(STATE_SAVED, rec['stop_reason'])
             self._last_outcome = {
                 'recording_id': recording_id,
                 'recording_uid': rec['recording_uid'],
@@ -753,7 +932,10 @@ class RecordingManager:
                 'connection_identity': rec['connection_identity'],
                 'started_at': rec['started_at'],
                 'stopped_at': rec['stopped_at'],
+                'last_committed_ts': None,
+                'last_committed_at': None,
                 'elapsed_s': 0.0,
+                'duration_uncertain': rec['stop_reason'] == 'application_restart',
                 'max_duration_s': self.max_duration_seconds,
                 'max_rows': self.max_rows,
                 'sample_count': len(sample_rows),
@@ -761,6 +943,8 @@ class RecordingManager:
                 'current_label': labels_list[-1][1] if labels_list else None,
                 'per_sensor_counts': {e: len(grouped_samples[e]) for e in frozen_sensors},
                 'per_sensor_status': {e: 'saved' for e in frozen_sensors},
+                'missing_sensors': [],
+                'finalizable': False,
                 'invalid_events': rec['invalid_events'],
                 'unavailable_events': rec['unavailable_events'],
                 'duplicate_events': rec['duplicate_events'],
@@ -768,6 +952,8 @@ class RecordingManager:
                 'ignored_events': rec['ignored_events'],
                 'stop_reason': rec['stop_reason'],
                 'stop_reason_text': _stop_reason_description(rec['stop_reason']),
+                'stop_category': cat_code,
+                'stop_category_label': cat_label,
                 'error_message': None,
                 'finalized_session_id': sid,
             }
@@ -780,12 +966,20 @@ class RecordingManager:
         with self._lock:
             if self._active is not None and self._active['status'] in ACTIVE_RECORDING_STATES:
                 raise RecordingError('Stop the active recording before discarding it.', 409)
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._worker_thread.join(timeout=self.stop_wait_seconds)
+                if self._worker_thread.is_alive():
+                    raise RecordingError('Recording worker is still finishing shutdown; retry shortly.', 409)
+                self._worker_thread = None
             with closing(self._db_factory()) as conn, conn:
+                self._reconcile_orphaned_active_rows_locked(conn)
                 rec = conn.execute('SELECT * FROM ha_recordings WHERE id = ?', (recording_id,)).fetchone()
                 if not rec:
                     raise RecordingError('Recording draft not found.', 404)
                 if rec['status'] not in PENDING_DRAFT_STATES:
                     raise RecordingError(f'Recording in status "{rec["status"]}" cannot be discarded.', 400)
+                conn.execute('DELETE FROM ha_recording_samples WHERE recording_id = ?', (recording_id,))
+                conn.execute('DELETE FROM ha_recording_labels WHERE recording_id = ?', (recording_id,))
                 conn.execute(
                     'DELETE FROM ha_recordings WHERE id = ? AND status IN (?, ?)',
                     (recording_id, STATE_STOPPED, STATE_INTERRUPTED),
@@ -1321,10 +1515,18 @@ class RecordingManager:
 
         with self._lock:
             if self._active is not None:
+                cat_code, cat_label = _stop_reason_category(final_status, stop_reason)
+                ts_vals = [float(max(seen_labels))] if seen_labels else []
+                for d in seen_samples.values():
+                    if d:
+                        ts_vals.append(max(d))
+                last_comm = max(ts_vals) if ts_vals else None
                 self._active.update({
                     'status': final_status,
                     'stopped_at': stopped_at,
                     'stopped_ts': stopped_ts,
+                    'last_committed_ts': last_comm,
+                    'last_committed_at': _fmt_utc_ts(last_comm),
                     'sample_count': counters['sample_count'],
                     'label_count': counters['label_count'],
                     'current_label': current_label,
@@ -1337,6 +1539,9 @@ class RecordingManager:
                     'ignored_events': counters['ignored_events'],
                     'stop_reason': stop_reason,
                     'stop_reason_text': _stop_reason_description(stop_reason),
+                    'stop_category': cat_code,
+                    'stop_category_label': cat_label,
+                    'duration_uncertain': stop_reason == 'application_restart',
                     'error_message': error_message,
                 })
             if self._stopped_event is not None:

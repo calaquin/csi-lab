@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import home_assistant as ha
-from app import CSRF, app, db, persist_experiment, reset_ha_test_state
+from app import CSRF, app, db, delete_experiment, persist_experiment, recording_manager, reset_ha_test_state
 from recording import (
     STATE_DISCARDED,
     STATE_IDLE,
@@ -490,7 +490,8 @@ def test_empty_or_partial_stream_cannot_finalize_and_atomic_rollback(tmp_path, m
         assert client.post('/connections/config/save', data={'token': CSRF, 'sensors': sensors, 'label_entity': 'input_select.csi_training_location'}, follow_redirects=False).status_code == 303
         assert client.post('/record/start', data={'name': 'Atomic Fail', 'consent': 'yes', 'token': CSRF}, follow_redirects=False).status_code == 303
         for _ in range(40):
-            if client.get('/record/status').json()['sample_count'] == 2:
+            st_cur = client.get('/record/status').json()
+            if st_cur['sample_count'] == 2 and st_cur['label_count'] == 3:
                 break
             time.sleep(0.05)
         assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
@@ -589,3 +590,394 @@ def test_lifespan_shutdown_and_v02_db_backward_compatibility(tmp_path, monkeypat
             assert rec_row['status'] == STATE_INTERRUPTED
             assert rec_row['stop_reason'] == 'application_shutdown'
             assert rec_row['sample_count'] == 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.3D: Finalization deduplication, logical deletion, recovery, concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_finalization_removes_draft_duplication_and_preserves_failure_and_idempotency(tmp_path, monkeypatch):
+    sensors = [f'sensor.synth_{i:02d}_movement_score' for i in range(1, 3)]
+    states = _make_sample_states(sensor_count=2, helper_count=1)
+    with MockHAServer(expected_token='dedup-tok', states_payload=states, initial_snapshot=_default_snapshot(sensors)) as srv:
+        client = TestClient(app)
+        _seed_saved_config(client, monkeypatch, tmp_path, srv, sensors=sensors, token='dedup-tok')
+
+        assert client.post('/record/start', data={'name': 'Dedup Test', 'consent': 'yes', 'token': CSRF}, follow_redirects=False).status_code == 303
+        srv.push_event({
+            'c': {
+                sensors[0]: {'+': {'s': '0.31', 'lc': 1798031001.25}},
+                sensors[1]: {'+': {'s': '0.42', 'lc': 1798031001.50}},
+                'input_select.csi_training_location': {'+': {'s': 'Kitchen', 'lc': 1798031001.0}},
+            }
+        })
+        srv.push_event({'c': {'input_select.csi_training_location': {'+': {'s': 'Not Training', 'lc': 1798031005.0}}}})
+        for _ in range(40):
+            st_cur = client.get('/record/status').json()
+            if st_cur['sample_count'] == 2 and st_cur['label_count'] == 2:
+                break
+            time.sleep(0.05)
+        assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        rid = client.get('/record/status').json()['recording_id']
+
+        # Before save: draft rows exist in ha_recording_samples / ha_recording_labels
+        with closing(db()) as conn:
+            assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = ?', (rid,)).fetchone()[0] == 2
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = ?', (rid,)).fetchone()[0] == 2
+
+        def failing_persist(*args, **kwargs):
+            raise RuntimeError('simulated persist failure')
+
+        with monkeypatch.context() as mp:
+            mp.setattr(recording_manager, '_persist_experiment', failing_persist)
+            with pytest.raises(RuntimeError, match='simulated persist failure'):
+                recording_manager.save_recording(rid)
+
+        with closing(db()) as conn:
+            assert conn.execute('SELECT status FROM ha_recordings WHERE id = ?', (rid,)).fetchone()[0] == STATE_STOPPED
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = ?', (rid,)).fetchone()[0] == 2
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = ?', (rid,)).fetchone()[0] == 2
+
+    # Re-run clean save using real persist_experiment in an isolated DB
+    db_path = tmp_path / 'dedup_clean.sqlite3'
+    monkeypatch.setenv('CSI_DB', str(db_path))
+    reset_ha_test_state()
+    with MockHAServer(expected_token='dedup-tok2', states_payload=states, initial_snapshot=_default_snapshot(sensors)) as srv:
+        client = TestClient(app)
+        _seed_saved_config(client, monkeypatch, tmp_path, srv, sensors=sensors, token='dedup-tok2')
+        assert client.post('/record/start', data={'name': 'Dedup Clean', 'consent': 'yes', 'token': CSRF}, follow_redirects=False).status_code == 303
+        srv.push_event({
+            'c': {
+                sensors[0]: {'+': {'s': '0.31', 'lc': 1798031001.25}},
+                sensors[1]: {'+': {'s': '0.42', 'lc': 1798031001.50}},
+                'input_select.csi_training_location': {'+': {'s': 'Kitchen', 'lc': 1798031001.0}},
+            }
+        })
+        srv.push_event({'c': {'input_select.csi_training_location': {'+': {'s': 'Not Training', 'lc': 1798031005.0}}}})
+        for _ in range(40):
+            st_cur = client.get('/record/status').json()
+            if st_cur['sample_count'] == 2 and st_cur['label_count'] == 2:
+                break
+            time.sleep(0.05)
+        assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        rid2 = client.get('/record/status').json()['recording_id']
+        assert client.post(f'/record/{rid2}/save', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        sid = client.get('/record/status').json()['finalized_session_id']
+        assert sid is not None
+
+        # Redundant draft measurement & label rows are atomically removed; finalized rows intact
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = ?', (rid2,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = ?', (rid2,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM samples WHERE session_id = ?', (sid,)).fetchone()[0] == 2
+            assert conn.execute('SELECT COUNT(*) FROM labels WHERE session_id = ?', (sid,)).fetchone()[0] == 2
+            rec_meta = conn.execute('SELECT status, finalized_session_id, sample_count, label_count FROM ha_recordings WHERE id = ?', (rid2,)).fetchone()
+            assert rec_meta['status'] == STATE_SAVED
+            assert rec_meta['finalized_session_id'] == sid
+            assert rec_meta['sample_count'] == 2
+            assert rec_meta['label_count'] == 2
+
+        # Repeated finalization stays idempotent (rejects with 409 and creates no duplicate session)
+        dup_resp = client.post(f'/record/{rid2}/save', data={'token': CSRF}, follow_redirects=False)
+        assert dup_resp.status_code == 409
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 1
+
+
+def test_reconcile_legacy_saved_drafts_and_preserve_ambiguous_records(tmp_path, monkeypatch):
+    db_path = tmp_path / 'reconcile_03c.sqlite3'
+    monkeypatch.setenv('CSI_DB', str(db_path))
+    reset_ha_test_state()
+
+    with closing(db()) as conn, conn:
+        # 1. Legacy consistent Phase 0.3C saved draft (matches finalized session digest and counts)
+        conn.execute(
+            "INSERT INTO sessions(id, name, digest, imported, label_entity, invalid, ignored) VALUES(10, 'Legacy 0.3C', 'ha-recording:legacy-uid-1', '2026-12-26 20:00 UTC', 'input_select.csi_training_location', 0, 0)"
+        )
+        conn.execute("INSERT INTO samples(session_id, entity, ts, score) VALUES(10, 'sensor.synth_01_movement_score', 1798032001.0, 0.5)")
+        conn.execute("INSERT INTO labels(session_id, ts, room) VALUES(10, 1798032000.0, 'Not Training')")
+        conn.execute(
+            """
+            INSERT INTO ha_recordings(
+                id, recording_uid, name, status, sensor_entities_json, label_entity, connection_identity,
+                consent_confirmed, consent_confirmed_at, created_at, started_ts, started_at, sample_count, label_count, finalized_session_id
+            ) VALUES(
+                1, 'legacy-uid-1', 'Legacy 0.3C', 'saved', '["sensor.synth_01_movement_score"]',
+                'input_select.csi_training_location', 'ws://192.168.1.50:8123/api/websocket',
+                1, '2026-12-26 19:59 UTC', '2026-12-26 19:59 UTC', 1798032000.0, '2026-12-26 19:59 UTC', 1, 1, 10
+            )
+            """
+        )
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(1, 'sensor.synth_01_movement_score', 1798032001.0, 0.5, 1798032001.1)")
+        conn.execute("INSERT INTO ha_recording_labels(recording_id, ts, room, received_ts) VALUES(1, 1798032000.0, 'Not Training', 1798032000.1)")
+
+        # 2. Ambiguous saved draft A: saved without finalized_session_id
+        conn.execute(
+            """
+            INSERT INTO ha_recordings(
+                id, recording_uid, name, status, sensor_entities_json, label_entity, connection_identity,
+                consent_confirmed, consent_confirmed_at, created_at, started_ts, started_at, sample_count, label_count, finalized_session_id
+            ) VALUES(
+                2, 'ambig-no-sid', 'Ambiguous No Session', 'saved', '["sensor.synth_01_movement_score"]',
+                'input_select.csi_training_location', 'ws://192.168.1.50:8123/api/websocket',
+                1, '2026-12-26 19:59 UTC', '2026-12-26 19:59 UTC', 1798032000.0, '2026-12-26 19:59 UTC', 1, 0, NULL
+            )
+            """
+        )
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(2, 'sensor.synth_01_movement_score', 1798032001.0, 0.6, 1798032001.1)")
+
+        # 3. Ambiguous saved draft B: mismatched finalized sample count
+        conn.execute(
+            "INSERT INTO sessions(id, name, digest, imported, label_entity, invalid, ignored) VALUES(11, 'Mismatch', 'ha-recording:ambig-mismatch', '2026-12-26 20:05 UTC', 'input_select.csi_training_location', 0, 0)"
+        )
+        conn.execute("INSERT INTO samples(session_id, entity, ts, score) VALUES(11, 'sensor.synth_01_movement_score', 1798032101.0, 0.4)")
+        conn.execute(
+            """
+            INSERT INTO ha_recordings(
+                id, recording_uid, name, status, sensor_entities_json, label_entity, connection_identity,
+                consent_confirmed, consent_confirmed_at, created_at, started_ts, started_at, sample_count, label_count, finalized_session_id
+            ) VALUES(
+                3, 'ambig-mismatch', 'Mismatch', 'saved', '["sensor.synth_01_movement_score"]',
+                'input_select.csi_training_location', 'ws://192.168.1.50:8123/api/websocket',
+                1, '2026-12-26 20:04 UTC', '2026-12-26 20:04 UTC', 1798032100.0, '2026-12-26 20:04 UTC', 2, 0, 11
+            )
+            """
+        )
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(3, 'sensor.synth_01_movement_score', 1798032101.0, 0.4, 1798032101.1)")
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(3, 'sensor.synth_01_movement_score', 1798032102.0, 0.5, 1798032102.1)")
+
+    reset_ha_test_state()
+    with TestClient(app) as client:
+        # Consistent legacy draft #1 had redundant draft rows removed without touching finalized session #10
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = 1').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = 1').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM samples WHERE session_id = 10').fetchone()[0] == 1
+            # Ambiguous drafts #2 and #3 were NOT silently deleted
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = 2').fetchone()[0] == 1
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = 3').fetchone()[0] == 2
+
+        ambig = recording_manager.get_ambiguous_drafts()
+        assert {item['recording_id'] for item in ambig} == {2, 3}
+        rec_page = client.get('/record')
+        assert rec_page.status_code == 200
+        assert 'Review draft #2' in rec_page.text
+        assert 'Review draft #3' in rec_page.text
+        assert 'for operator review without deleting data' in rec_page.text
+        assert 'Ambiguous No Session' in rec_page.text
+
+
+def test_logical_deletion_removes_direct_and_imported_data_cleanly(tmp_path, monkeypatch):
+    sensors = ['sensor.synth_01_movement_score']
+    states = _make_sample_states(sensor_count=1, helper_count=1)
+
+    with MockHAServer(expected_token='del-tok', states_payload=states, initial_snapshot=_default_snapshot(sensors)) as srv:
+        client = TestClient(app)
+        _seed_saved_config(client, monkeypatch, tmp_path, srv, sensors=sensors, token='del-tok')
+
+        # Create an unrelated imported experiment + set a global alias
+        csv_body = (
+            'entity_id,state,last_changed\n'
+            'sensor.synth_01_movement_score,0.12,2026-12-26T10:00:01Z\n'
+            'input_select.csi_training_location,Not Training,2026-12-26T10:00:00Z\n'
+        )
+        imp_resp = client.post(
+            '/import',
+            data={'name': 'Unrelated CSV', 'consent': 'yes', 'token': CSRF},
+            files={'file': ('exp.csv', csv_body.encode(), 'text/csv')},
+            follow_redirects=False,
+        )
+        assert imp_resp.status_code == 303
+        imported_sid = int(imp_resp.headers['location'].rsplit('/', 1)[-1])
+
+        assert client.post(
+            f'/sessions/{imported_sid}/aliases',
+            data={'token': CSRF, 'entity_1': sensors[0], 'alias_1': 'Hallway Primary'},
+            follow_redirects=False,
+        ).status_code == 303
+
+        # Direct recording -> save
+        assert client.post('/record/start', data={'name': 'Direct To Delete', 'consent': 'yes', 'token': CSRF}, follow_redirects=False).status_code == 303
+        srv.push_event({'c': {sensors[0]: {'+': {'s': '0.55', 'lc': 1798033001.0}}}})
+        for _ in range(40):
+            if client.get('/record/status').json()['sample_count'] == 1:
+                break
+            time.sleep(0.05)
+        assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        rid = client.get('/record/status').json()['recording_id']
+        assert client.post(f'/record/{rid}/save', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        direct_sid = client.get('/record/status').json()['finalized_session_id']
+        assert direct_sid != imported_sid
+
+        # Delete direct experiment via POST route (requires explicit confirm='yes')
+        assert client.post(f'/sessions/{direct_sid}/delete', data={'token': CSRF, 'confirm': 'yes'}, follow_redirects=False).status_code == 303
+        assert client.get(f'/sessions/{direct_sid}').status_code == 404
+        # Saved banner for deleted session is cleared from /record
+        assert 'Open finalized experiment' not in client.get('/record').text
+
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM sessions WHERE id = ?', (direct_sid,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM samples WHERE session_id = ?', (direct_sid,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM labels WHERE session_id = ?', (direct_sid,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM session_metadata WHERE session_id = ?', (direct_sid,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM ha_recordings WHERE id = ? OR finalized_session_id = ?', (rid, direct_sid)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = ?', (rid,)).fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_labels WHERE recording_id = ?', (rid,)).fetchone()[0] == 0
+            # Unrelated imported experiment, aliases, and saved HA sensor config survive
+            assert conn.execute('SELECT COUNT(*) FROM sessions WHERE id = ?', (imported_sid,)).fetchone()[0] == 1
+            assert conn.execute('SELECT alias FROM sensor_aliases WHERE entity = ?', (sensors[0],)).fetchone()[0] == 'Hallway Primary'
+            assert conn.execute('SELECT COUNT(*) FROM ha_sensor_config WHERE id = 1').fetchone()[0] == 1
+
+        # Imported experiment deletion remains clean as well
+        assert client.post(f'/sessions/{imported_sid}/delete', data={'token': CSRF, 'confirm': 'yes'}, follow_redirects=False).status_code == 303
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM labels').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM session_metadata').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM sensor_aliases').fetchone()[0] == 1
+            assert conn.execute('SELECT COUNT(*) FROM ha_sensor_config').fetchone()[0] == 1
+
+
+def test_abrupt_termination_recovery_diagnostics_and_no_auto_reconnect(tmp_path, monkeypatch):
+    db_path = tmp_path / 'abrupt_crash.sqlite3'
+    monkeypatch.setenv('CSI_DB', str(db_path))
+    reset_ha_test_state()
+
+    sensors = [f'sensor.synth_{i:02d}_movement_score' for i in range(1, 3)]
+    with closing(db()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO ha_sensor_config(id, sensor_entities_json, label_entity, connection_identity, created_at, updated_at, schema_version)
+            VALUES(1, ?, 'input_select.csi_training_location', 'ws://192.168.1.99:8123/api/websocket', '2026-12-26 20:00 UTC', '2026-12-26 20:00 UTC', 1)
+            """,
+            (json.dumps(sensors),),
+        )
+        # Simulate an abrupt process kill leaving an orphaned 'recording' draft with committed rows from only sensor 1
+        conn.execute(
+            """
+            INSERT INTO ha_recordings(
+                id, recording_uid, name, status, sensor_entities_json, label_entity, connection_identity,
+                consent_confirmed, consent_confirmed_at, created_at, started_ts, started_at, sample_count, label_count,
+                invalid_events, unavailable_events, duplicate_events, out_of_order_events, ignored_events
+            ) VALUES(
+                1, 'crash-uid-1', 'Abrupt Kill Draft', 'recording', ?, 'input_select.csi_training_location',
+                'ws://192.168.1.99:8123/api/websocket', 1, '2026-12-26 20:01 UTC', '2026-12-26 20:01 UTC',
+                1798034000.0, '2026-12-26 20:01 UTC', 1, 2, 1, 0, 1, 0, 0
+            )
+            """,
+            (json.dumps(sensors),),
+        )
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(1, ?, 1798034005.25, 0.44, 1798034005.3)", (sensors[0],))
+        conn.execute("INSERT INTO ha_recording_labels(recording_id, ts, room, received_ts) VALUES(1, 1798034000.0, 'Not Training', 1798034000.1)")
+        conn.execute("INSERT INTO ha_recording_labels(recording_id, ts, room, received_ts) VALUES(1, 1798034002.0, 'Study', 1798034002.1)")
+
+    # Startup against an unreachable endpoint must NEVER try to reconnect; it marks draft interrupted cleanly
+    with TestClient(app) as client:
+        st = client.get('/record/status').json()
+        assert st['status'] == STATE_INTERRUPTED
+        assert st['stop_reason'] == 'application_restart'
+        assert st['stop_category'] == 'restart'
+        assert st['duration_uncertain'] is True
+        assert st['last_committed_ts'] == 1798034005.25
+        assert st['missing_sensors'] == [sensors[1]]
+        assert st['finalizable'] is False
+
+        rec_html = client.get('/record').text
+        assert 'Interrupted by application restart' in rec_html
+        assert 'Restart detected at' in rec_html
+        assert 'Last committed measurement/label' in rec_html
+        assert 'uncommitted in-memory batch' in rec_html
+        assert 'Missing sensor streams' in rec_html
+        assert 'Not eligible' in rec_html
+        assert 'Abrupt Kill Draft' in rec_html
+
+        # Unfinalizable recovered draft cannot be promoted silently and remains retained until discarded
+        save_resp = client.post('/record/1/save', data={'token': CSRF}, follow_redirects=False)
+        assert save_resp.status_code == 400
+        assert client.get('/record/status').json()['status'] == STATE_INTERRUPTED
+
+        # Operator can explicitly discard the unfinalizable recovered draft
+        assert client.post('/record/1/discard', data={'token': CSRF, 'confirm': 'yes'}, follow_redirects=False).status_code == 303
+        assert client.get('/record/status').json()['status'] == STATE_DISCARDED
+
+    # Recoverable draft (all sensors have committed samples) can be saved cleanly after restart reconciliation
+    reset_ha_test_state()
+    with closing(db()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO ha_recordings(
+                id, recording_uid, name, status, sensor_entities_json, label_entity, connection_identity,
+                consent_confirmed, consent_confirmed_at, created_at, started_ts, started_at, sample_count, label_count
+            ) VALUES(
+                2, 'crash-uid-2', 'Recoverable Restart Draft', 'recording', ?, 'input_select.csi_training_location',
+                'ws://192.168.1.99:8123/api/websocket', 1, '2026-12-26 20:10 UTC', '2026-12-26 20:10 UTC',
+                1798035000.0, '2026-12-26 20:10 UTC', 2, 1
+            )
+            """,
+            (json.dumps([sensors[0]]),),
+        )
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(2, ?, 1798035001.5, 0.33, 1798035001.6)", (sensors[0],))
+        conn.execute("INSERT INTO ha_recording_samples(recording_id, entity, ts, score, received_ts) VALUES(2, ?, 1798035002.5, 0.66, 1798035002.6)", (sensors[0],))
+        conn.execute("INSERT INTO ha_recording_labels(recording_id, ts, room, received_ts) VALUES(2, 1798035000.0, 'Not Training', 1798035000.1)")
+
+    with TestClient(app) as client:
+        st2 = client.get('/record/status').json()
+        assert st2['status'] == STATE_INTERRUPTED
+        assert st2['finalizable'] is True
+        assert client.post('/record/2/save', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        sid2 = client.get('/record/status').json()['finalized_session_id']
+        assert client.get(f'/sessions/{sid2}').status_code == 200
+        with closing(db()) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM ha_recording_samples WHERE recording_id = 2').fetchone()[0] == 0
+            assert conn.execute('SELECT COUNT(*) FROM samples WHERE session_id = ?', (sid2,)).fetchone()[0] == 2
+
+
+def test_concurrency_stop_save_discard_and_ha_config_guards(tmp_path, monkeypatch):
+    sensors = ['sensor.synth_01_movement_score']
+    states = _make_sample_states(sensor_count=1, helper_count=1)
+
+    with MockHAServer(expected_token='conc-tok', states_payload=states, initial_snapshot=_default_snapshot(sensors)) as srv:
+        client = TestClient(app)
+        _seed_saved_config(client, monkeypatch, tmp_path, srv, sensors=sensors, token='conc-tok')
+
+        assert client.post('/record/start', data={'name': 'Concurrency Run', 'consent': 'yes', 'token': CSRF}, follow_redirects=False).status_code == 303
+        srv.push_event({'c': {sensors[0]: {'+': {'s': '0.50', 'lc': 1798036001.0}}}})
+        for _ in range(40):
+            if client.get('/record/status').json()['sample_count'] == 1:
+                break
+            time.sleep(0.05)
+
+        rid = client.get('/record/status').json()['recording_id']
+
+        # Active recording blocks save, discard, connection test, discovery, config save/clear
+        assert client.post(f'/record/{rid}/save', data={'token': CSRF}, follow_redirects=False).status_code == 409
+        assert client.post(f'/record/{rid}/discard', data={'token': CSRF, 'confirm': 'yes'}, follow_redirects=False).status_code == 409
+        assert client.post('/connections/test', data={'token': CSRF}, follow_redirects=False).status_code == 409
+        assert client.post('/connections/discover', data={'token': CSRF}, follow_redirects=False).status_code == 409
+        assert client.post(
+            '/connections/config/save',
+            data={'token': CSRF, 'sensors': sensors, 'label_entity': 'input_select.csi_training_location'},
+            follow_redirects=False,
+        ).status_code == 409
+        assert client.post('/connections/config/clear', data={'token': CSRF}, follow_redirects=False).status_code == 409
+
+        # Stop is idempotent and ensures no late events are accepted after stop
+        assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        assert client.post('/record/stop', data={'token': CSRF}, follow_redirects=False).status_code == 303
+        srv.push_event({'c': {sensors[0]: {'+': {'s': '0.99', 'lc': 1798036099.0}}}})
+        time.sleep(0.15)
+        assert client.get('/record/status').json()['sample_count'] == 1
+
+        # Concurrent save vs discard on same stopped draft: exactly one wins, second gets 404 or 409 cleanly
+        c2 = TestClient(app)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_save = pool.submit(client.post, f'/record/{rid}/save', data={'token': CSRF}, follow_redirects=False)
+            f_disc = pool.submit(c2.post, f'/record/{rid}/discard', data={'token': CSRF, 'confirm': 'yes'}, follow_redirects=False)
+            r_save = f_save.result(timeout=5.0)
+            r_disc = f_disc.result(timeout=5.0)
+        assert 303 in (r_save.status_code, r_disc.status_code)
+        other = r_disc if r_save.status_code == 303 else r_save
+        assert other.status_code in (400, 404, 409)
