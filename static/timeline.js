@@ -16,6 +16,8 @@
   var panLeftBtn = document.getElementById('tl-pan-left');
   var panRightBtn = document.getElementById('tl-pan-right');
   var resetBtn = document.getElementById('tl-reset');
+  var showAllBtn = document.getElementById('tl-show-all');
+  var hideAllBtn = document.getElementById('tl-hide-all');
 
   if (!canvas || !canvas.getContext) {
     if (statusEl) statusEl.textContent = 'Canvas is not supported in this browser.';
@@ -26,43 +28,47 @@
   var darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
   function getPalette() {
+    if (window.CSISensorPalette) {
+      return window.CSISensorPalette.getThemePalette();
+    }
     var dark = darkQuery ? darkQuery.matches : false;
-    if (dark) {
-      return {
-        bg: '#141c25',
-        grid: 'rgba(161, 174, 190, 0.16)',
-        axis: '#6b7d91',
-        ink: '#e7edf4',
-        muted: '#a1aebe',
-        crosshair: 'rgba(231, 237, 244, 0.45)',
-        activeFill: 'rgba(97, 212, 197, 0.13)',
-        activeBorder: 'rgba(97, 212, 197, 0.55)',
-        activeText: '#8be6d9',
-        inactiveFill: 'rgba(161, 174, 190, 0.06)',
-        inactiveText: '#8d9cad',
-        openFill: 'rgba(245, 158, 11, 0.12)',
-        openBorder: 'rgba(245, 158, 11, 0.65)',
-        openText: '#fbbf24',
-        sensors: ['#56B4E9', '#E69F00', '#D494FF']
-      };
+    return {
+      dark: dark,
+      bg: dark ? '#141c25' : '#fbfcfd',
+      grid: dark ? 'rgba(161, 174, 190, 0.16)' : 'rgba(23, 32, 44, 0.10)',
+      axis: dark ? '#6b7d91' : '#8b99ab',
+      ink: dark ? '#e7edf4' : '#17202c',
+      muted: dark ? '#a1aebe' : '#5a6678',
+      crosshair: dark ? 'rgba(231, 237, 244, 0.45)' : 'rgba(23, 32, 44, 0.35)',
+      activeFill: dark ? 'rgba(97, 212, 197, 0.13)' : 'rgba(8, 127, 131, 0.10)',
+      activeBorder: dark ? 'rgba(97, 212, 197, 0.55)' : 'rgba(8, 127, 131, 0.48)',
+      activeText: dark ? '#8be6d9' : '#065f62',
+      inactiveFill: dark ? 'rgba(161, 174, 190, 0.06)' : 'rgba(100, 113, 132, 0.06)',
+      inactiveText: dark ? '#8d9cad' : '#647184',
+      openFill: dark ? 'rgba(245, 158, 11, 0.12)' : 'rgba(217, 119, 6, 0.10)',
+      openBorder: dark ? 'rgba(245, 158, 11, 0.65)' : 'rgba(217, 119, 6, 0.60)',
+      openText: dark ? '#fbbf24' : '#9a4d04',
+      sensors: dark ? ['#56B4E9', '#E69F00', '#D494FF'] : ['#0072B2', '#D55E00', '#7A3E9D']
+    };
+  }
+
+  function getSensorStyle(idx, palette) {
+    if (window.CSISensorPalette) {
+      return window.CSISensorPalette.getSensorStyle(idx, palette.dark);
     }
     return {
-      bg: '#fbfcfd',
-      grid: 'rgba(23, 32, 44, 0.10)',
-      axis: '#8b99ab',
-      ink: '#17202c',
-      muted: '#5a6678',
-      crosshair: 'rgba(23, 32, 44, 0.35)',
-      activeFill: 'rgba(8, 127, 131, 0.10)',
-      activeBorder: 'rgba(8, 127, 131, 0.48)',
-      activeText: '#065f62',
-      inactiveFill: 'rgba(100, 113, 132, 0.06)',
-      inactiveText: '#647184',
-      openFill: 'rgba(217, 119, 6, 0.10)',
-      openBorder: 'rgba(217, 119, 6, 0.60)',
-      openText: '#9a4d04',
-      sensors: ['#0072B2', '#D55E00', '#7A3E9D']
+      color: palette.sensors[idx % palette.sensors.length],
+      dash: [],
+      patternName: 'solid'
     };
+  }
+
+  function applySwatch(el, style) {
+    if (window.CSISensorPalette) {
+      window.CSISensorPalette.applySwatchStyle(el, style);
+    } else if (el && style) {
+      el.style.backgroundColor = style.color;
+    }
   }
 
   var state = {
@@ -73,7 +79,7 @@
     viewStart: 0,
     viewEnd: 1,
     minSpan: 0.05,
-    visible: [true, true, true],
+    visible: [],
     hoverX: null,
     hoverY: null,
     drag: null,
@@ -224,10 +230,13 @@
 
     if (statusEl) {
       if (d.downsampled) {
+        var budgetNote = d.adaptive_budget_applied
+          ? '; adaptive limit ' + d.max_points_per_sensor.toLocaleString() + '/sensor across ' + d.sensor_count + ' sensors'
+          : '';
         statusEl.className = 'note timeline-status warn';
         statusEl.textContent = 'Visualization downsampled: showing ' +
           d.displayed_samples.toLocaleString() + ' of ' + d.total_samples.toLocaleString() +
-          ' stored measurements (min/max envelope preserving original timestamps and values; original SQLite data intact; zoom in for full resolution).';
+          ' stored measurements (min/max envelope preserving original timestamps and values' + budgetNote + '; original SQLite data intact; zoom in for full resolution).';
       } else {
         var inViewCount = 0;
         for (var i = 0; i < d.series.length; i++) {
@@ -254,6 +263,7 @@
 
     state.overview.series.forEach(function (s, idx) {
       var name = sensorLabel(s);
+      var style = getSensorStyle(idx, palette);
       var label = document.createElement('label');
       label.className = 'tl-toggle' + (state.visible[idx] ? ' active' : '');
 
@@ -269,13 +279,14 @@
 
       var swatch = document.createElement('span');
       swatch.className = 'tl-swatch';
-      swatch.style.backgroundColor = palette.sensors[idx % palette.sensors.length];
+      applySwatch(swatch, style);
 
       var textWrap = document.createElement('span');
       textWrap.className = 'tl-toggle-text';
 
       var title = document.createElement('strong');
-      title.textContent = name + ' (' + s.total_samples.toLocaleString() + ')';
+      var patSuffix = style.patternName !== 'solid' ? (' · ' + style.patternName) : '';
+      title.textContent = name + ' (' + s.total_samples.toLocaleString() + patSuffix + ')';
 
       var entityCode = document.createElement('code');
       entityCode.textContent = s.entity;
@@ -346,12 +357,13 @@
     var snapped = [];
     state.data.series.forEach(function (s, idx) {
       if (!state.visible[idx]) return;
+      var style = getSensorStyle(idx, palette);
       var row = document.createElement('div');
       row.className = 'tl-tip-row';
 
       var dot = document.createElement('span');
       dot.className = 'tl-tip-dot';
-      dot.style.backgroundColor = palette.sensors[idx % palette.sensors.length];
+      applySwatch(dot, style);
       row.appendChild(dot);
 
       var nearestIdx = binarySearchNearest(s.points, hoverTs);
@@ -387,7 +399,8 @@
     if (!state.data) return;
     var rect = wrap.getBoundingClientRect();
     var width = Math.max(280, Math.floor(rect.width));
-    var height = width < 520 ? 300 : 370;
+    var sensorCount = state.data.series ? state.data.series.length : 3;
+    var height = width < 520 ? 300 : (sensorCount > 8 ? 420 : 370);
     var dpr = window.devicePixelRatio || 1;
 
     if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
@@ -564,7 +577,8 @@
       var pts = s.points;
       if (!pts || !pts.length) return;
 
-      var color = palette.sensors[idx % palette.sensors.length];
+      var style = getSensorStyle(idx, palette);
+      var color = style.color;
       var gapThreshold = state.gapThresholds[idx] || Infinity;
 
       var startIdx = Math.max(0, lowerBound(pts, state.viewStart) - 1);
@@ -572,9 +586,11 @@
       var visibleCount = Math.max(0, endIdx - startIdx + 1);
       var drawAllDots = visibleCount <= 300;
 
+      ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.75;
       ctx.lineJoin = 'round';
+      ctx.setLineDash(style.dash);
       ctx.beginPath();
 
       var prevPt = null;
@@ -590,6 +606,7 @@
         prevPt = pt;
       }
       ctx.stroke();
+      ctx.restore();
 
       ctx.fillStyle = color;
       for (var k2 = startIdx; k2 <= endIdx; k2++) {
@@ -640,7 +657,7 @@
           ctx.beginPath();
           ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.strokeStyle = palette.sensors[item.idx % palette.sensors.length];
+          ctx.strokeStyle = getSensorStyle(item.idx, palette).color;
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
@@ -906,6 +923,18 @@
     panByFraction(0.25);
   });
   if (resetBtn) resetBtn.addEventListener('click', resetZoom);
+  if (showAllBtn) showAllBtn.addEventListener('click', function () {
+    if (!state.overview) return;
+    state.visible = state.overview.series.map(function () { return true; });
+    renderLegend();
+    draw();
+  });
+  if (hideAllBtn) hideAllBtn.addEventListener('click', function () {
+    if (!state.overview) return;
+    state.visible = state.overview.series.map(function () { return false; });
+    renderLegend();
+    draw();
+  });
 
   if (window.ResizeObserver) {
     var ro = new ResizeObserver(function () { draw(); });

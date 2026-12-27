@@ -22,10 +22,12 @@ from analysis import (
     INACTIVE,
     MAX_ALIAS_LENGTH,
     MAX_COMPARE_SESSIONS,
+    MAX_SENSORS,
     MIN_COMPARE_SESSIONS,
     MIN_LOCATION_SAMPLES,
     MIN_PAIRED_BINS,
     MIN_REPEAT_VISITS,
+    MIN_SENSORS,
     SHORT_VISIT_SECONDS,
     analyze_experiment,
     compare_experiments,
@@ -33,11 +35,14 @@ from analysis import (
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 100_000
+MAX_TIMELINE_POINTS_PER_SENSOR = 4000
+MAX_TIMELINE_TOTAL_POINTS = 16000
+MIN_TIMELINE_POINTS_PER_SENSOR = 100
 CSS = '''
 :root{color-scheme:light dark;--bg:#f7f8fa;--panel:#fff;--ink:#17202c;--muted:#647184;--line:#dce1e8;--accent:#087f83;--soft:#e8f5f3;--warn-bg:#fef3c7;--warn-ink:#92400e;--warn-line:#f59e0b;--err-bg:#fee2e2;--err-ink:#991b1b;--err-line:#ef4444} @media(prefers-color-scheme:dark){:root{--bg:#10151c;--panel:#19222d;--ink:#e7edf4;--muted:#a1aebe;--line:#344250;--accent:#61d4c5;--soft:#163631;--warn-bg:#2f2209;--warn-ink:#fcd34d;--warn-line:#b45309;--err-bg:#3b1414;--err-ink:#fca5a5;--err-line:#dc2626}}
 *{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif;margin:0}main{max-width:1100px;margin:auto;padding:26px 18px 60px}header{display:flex;justify-content:space-between;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:24px}a{color:var(--accent)}header a{text-decoration:none;font-size:22px;font-weight:800}h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 12px}h2{font-size:19px;margin:0 0 14px}h3{font-size:16px;margin:16px 0 8px}p{margin:8px 0 16px}.muted,small{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.metric{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric strong{font-size:26px;display:block;line-height:1.3}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;white-space:nowrap}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}code{font-size:12px;overflow-wrap:anywhere}form label{display:block;margin:14px 0 6px;font-weight:600}input[type=text],input[type=file],select{display:block;width:100%;max-width:600px;padding:10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--ink)}select.inline-select{display:inline-block;width:auto;min-width:180px;padding:7px 10px;font-size:13px}button{border:0;border-radius:8px;padding:11px 16px;font-weight:650;font-size:14px;background:var(--accent);color:var(--bg);cursor:pointer;margin-top:12px}button:disabled{opacity:.45;cursor:not-allowed}.danger{background:transparent;color:#d65b52;border:1px solid #d65b52}.note{background:var(--soft);padding:12px 15px;border-radius:8px}.tag{color:var(--muted);font-size:12px;font-weight:600}.bar{height:5px;background:var(--line);border-radius:9px;min-width:70px;margin-top:6px}.bar i{height:5px;background:var(--accent);display:block;border-radius:9px}.check{font-weight:400!important}footer{font-size:12px;color:var(--muted);margin-top:30px}
-.tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:12px;height:12px;border-radius:3px;flex:0 0 auto}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:340px;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}
-.an-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin:10px 0 14px}.an-toolbar label{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px}.an-scale{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.an-scale-bar{width:110px;height:10px;border-radius:4px;border:1px solid var(--line)}.hm-cell{text-align:right;font-variant-numeric:tabular-nums;border-radius:4px}.hm-missing{color:var(--muted);font-style:italic;background:repeating-linear-gradient(-45deg,transparent,transparent 5px,rgba(128,128,128,.08) 5px,rgba(128,128,128,.08) 10px)}.hm-val{display:block;font-weight:700}.hm-sub{display:block;font-size:11px;opacity:.85}.sensor-hdr{display:inline-flex;align-items:center;gap:6px}.sensor-dot{width:10px;height:10px;border-radius:3px;display:inline-block;flex:0 0 auto}
+.tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0;max-height:220px;overflow-y:auto;padding-right:2px}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:18px;height:10px;border-radius:3px;flex:0 0 auto;display:inline-block}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:380px;max-height:290px;overflow-y:auto;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:12px;height:8px;border-radius:2px;flex:0 0 auto;display:inline-block}
+.an-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin:10px 0 14px}.an-toolbar label{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px}.an-scale{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.an-scale-bar{width:110px;height:10px;border-radius:4px;border:1px solid var(--line)}.hm-cell{text-align:right;font-variant-numeric:tabular-nums;border-radius:4px}.hm-missing{color:var(--muted);font-style:italic;background:repeating-linear-gradient(-45deg,transparent,transparent 5px,rgba(128,128,128,.08) 5px,rgba(128,128,128,.08) 10px)}.hm-val{display:block;font-weight:700}.hm-sub{display:block;font-size:11px;opacity:.85}.sensor-hdr{display:inline-flex;align-items:center;gap:6px}.sensor-dot{width:14px;height:9px;border-radius:2px;display:inline-block;flex:0 0 auto}
 .corr-cell{text-align:center;font-variant-numeric:tabular-nums;min-width:120px}.corr-unavail{color:var(--muted);font-size:12px}
 .diag-list{display:grid;gap:10px;margin:12px 0}.diag-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}.diag-item.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.diag-item.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;border:1px solid var(--line);background:var(--panel);color:var(--ink);margin-right:6px}.badge.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.badge.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}
 .alias-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px}.alias-field label{margin:0 0 4px;font-size:13px}.alias-field input[type=text]{max-width:none}
@@ -81,7 +86,7 @@ def fmt_time(t):
 
 
 def parse_csv(blob):
-    """Accept exactly three movement score streams and one manual label stream."""
+    """Accept 1–16 movement score streams and exactly one manual label stream."""
     if not blob or len(blob) > MAX_BYTES:
         raise ValueError('CSV must be between 1 byte and 5 MiB.')
     reader = csv.DictReader(io.StringIO(blob.decode('utf-8-sig')))
@@ -112,16 +117,34 @@ def parse_csv(blob):
                 labels[entity].append((t, state))
         except (ValueError, OverflowError):
             invalid += 1
-    if len(samples) != 3 or len(labels) != 1:
-        raise ValueError('Select exactly three Movement Score entities and one CSI Training Location helper in Home Assistant History.')
+    sensor_count = len(samples)
+    label_count = len(labels)
+    if sensor_count < MIN_SENSORS:
+        raise ValueError(
+            f'No eligible Movement Score sensors (sensor.*_movement_score) found. '
+            f'Select between {MIN_SENSORS} and {MAX_SENSORS} Movement Score entities and exactly 1 CSI Training Location helper in Home Assistant History.'
+        )
+    if sensor_count > MAX_SENSORS:
+        raise ValueError(
+            f'Found {sensor_count} Movement Score sensors; CSI Lab supports between {MIN_SENSORS} and {MAX_SENSORS} sensors per experiment. '
+            f'Export a selection with at most {MAX_SENSORS} sensor.*_movement_score entities.'
+        )
+    if label_count == 0:
+        raise ValueError(
+            f'No eligible CSI Training Location helper (input_select.*csi_training_location) found. '
+            f'Select between {MIN_SENSORS} and {MAX_SENSORS} Movement Score entities and exactly 1 CSI Training Location helper in Home Assistant History.'
+        )
+    if label_count > 1:
+        raise ValueError(
+            f'Found {label_count} CSI Training Location helpers; select exactly 1 input_select.*csi_training_location helper in Home Assistant History.'
+        )
+    ordered_samples = {e: sorted(samples[e], key=lambda p: p[0]) for e in sorted(samples)}
     label_entity, changes = next(iter(labels.items()))
     changes.sort(key=lambda p: p[0])
-    for values in samples.values():
-        values.sort(key=lambda p: p[0])
     # Do not infer an end time for a final active label. Only explicit closed intervals count.
     intervals = [(a[0], b[0], a[1]) for a, b in zip(changes, changes[1:])
                  if a[1].casefold() not in INACTIVE and b[0] > a[0]]
-    return samples, label_entity, changes, intervals, invalid, ignored
+    return ordered_samples, label_entity, changes, intervals, invalid, ignored
 
 
 SCHEMA = '''
@@ -178,14 +201,14 @@ def health():
 @app.get('/', response_class=HTMLResponse)
 def home():
     with closing(db()) as conn:
-        rows = conn.execute('SELECT s.*, (SELECT COUNT(*) FROM samples WHERE session_id=s.id) AS n, (SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l FROM sessions s ORDER BY id DESC').fetchall()
-    listing = ''.join(f'<tr><td><a href="/sessions/{r["id"]}">{esc(r["name"])}</a></td><td>{esc(r["imported"])}</td><td class="num">{r["n"]:,}</td><td class="num">{r["l"]:,}</td></tr>' for r in rows)
+        rows = conn.execute('SELECT s.*, (SELECT COUNT(*) FROM samples WHERE session_id=s.id) AS n, (SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l, (SELECT COUNT(DISTINCT entity) FROM samples WHERE session_id=s.id) AS sc FROM sessions s ORDER BY id DESC').fetchall()
+    listing = ''.join(f'<tr><td><a href="/sessions/{r["id"]}">{esc(r["name"])}</a></td><td>{esc(r["imported"])}</td><td class="num">{r["sc"]}</td><td class="num">{r["n"]:,}</td><td class="num">{r["l"]:,}</td></tr>' for r in rows)
     if not listing:
-        listing = '<tr><td colspan="4" class="muted">No experiments imported yet.</td></tr>'
+        listing = '<tr><td colspan="5" class="muted">No experiments imported yet.</td></tr>'
     compare_cta = '<a href="/compare">Compare experiments →</a>' if len(rows) >= MIN_COMPARE_SESSIONS else ''
     return page(
         'Experiments',
-        f'''<h1>Wireless sensing experiments</h1><p class="muted">Review manually labeled Home Assistant recordings, check data quality, and compare independent experiments offline.</p><div class="metrics"><div class="metric"><span class="muted">Experiments</span><strong>{len(rows)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in rows):,}</strong></div><div class="metric"><span class="muted">Label records</span><strong>{sum(r['l'] for r in rows):,}</strong></div></div><section class="panel"><h2>Import an experiment</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="{CSRF}"><label for="name">Experiment name</label><input id="name" name="name" type="text" maxlength="100" required placeholder="Experiment 001"><label for="file">Home Assistant history CSV</label><input id="file" name="file" type="file" accept=".csv,text/csv" required><label class="check"><input type="checkbox" name="consent" value="yes" required> This recording contains only my own or explicitly consented experimental data.</label><button type="submit">Import experiment</button></form><p class="muted"><small>Use a separate export for each independent recording. Up to 5 MiB and 100,000 rows. No cloud processing.</small></p></section><section class="panel"><div class="section-hdr"><h2>Experiment library</h2>{compare_cta}</div><div class="scroll"><table><thead><tr><th>Experiment</th><th>Imported</th><th class="num">Measurements</th><th class="num">Labels</th></tr></thead><tbody>{listing}</tbody></table></div></section>''',
+        f'''<h1>Wireless sensing experiments</h1><p class="muted">Review manually labeled Home Assistant recordings, check data quality, and compare independent experiments offline.</p><div class="metrics"><div class="metric"><span class="muted">Experiments</span><strong>{len(rows)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in rows):,}</strong></div><div class="metric"><span class="muted">Label records</span><strong>{sum(r['l'] for r in rows):,}</strong></div></div><section class="panel"><h2>Import an experiment</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="{CSRF}"><label for="name">Experiment name</label><input id="name" name="name" type="text" maxlength="100" required placeholder="Experiment 001"><label for="file">Home Assistant history CSV</label><input id="file" name="file" type="file" accept=".csv,text/csv" required><label class="check"><input type="checkbox" name="consent" value="yes" required> This recording contains only my own or explicitly consented experimental data.</label><button type="submit">Import experiment</button></form><p class="muted"><small>Select {MIN_SENSORS}–{MAX_SENSORS} Movement Score sensors and 1 CSI Training Location helper. Use a separate export for each independent recording. Up to 5 MiB and 100,000 rows. No cloud processing.</small></p></section><section class="panel"><div class="section-hdr"><h2>Experiment library</h2>{compare_cta}</div><div class="scroll"><table><thead><tr><th>Experiment</th><th>Imported</th><th class="num">Sensors</th><th class="num">Measurements</th><th class="num">Labels</th></tr></thead><tbody>{listing}</tbody></table></div></section>''',
         active_nav='experiments',
     )
 
@@ -197,7 +220,7 @@ def about():
         f'''<h1>About CSI Lab</h1>
 <p class="muted">A local-first, consent-based offline research workbench for reviewing manually labeled ESPectre movement-score exports from Home Assistant.</p>
 <section class="panel"><h2>Purpose and Scope</h2>
-<p>CSI Lab supports exploratory data-quality review, signal visualization, descriptive statistical inspection, and cross-experiment comparison across offline Home Assistant CSV exports containing three <code>sensor.*_movement_score</code> entities and one <code>input_select.*csi_training_location</code> helper.</p>
+<p>CSI Lab supports exploratory data-quality review, signal visualization, descriptive statistical inspection, and cross-experiment comparison across offline Home Assistant CSV exports containing between {MIN_SENSORS} and {MAX_SENSORS} <code>sensor.*_movement_score</code> entities and one <code>input_select.*csi_training_location</code> helper.</p>
 <p class="note">CSI Lab does <strong>not</strong> perform live monitoring, automated location prediction, occupancy inference, participant identification, machine learning, raw CSI collection, or respiratory estimation.</p>
 </section>
 <section class="panel"><h2>Statistical Methodology</h2>
@@ -205,7 +228,7 @@ def about():
 <li><strong>State-change semantics:</strong> Home Assistant history CSVs record state changes rather than fixed-rate samples. Descriptive metrics summarize the unweighted distribution of recorded state-change events, not time-weighted statistics of a continuous physical signal.</li>
 <li><strong>Summary metrics:</strong> Computed from original SQLite rows (never visualization-downsampled points) using Hyndman-Fan Type 7 linear-interpolation percentiles (<code>p10</code>, <code>p25</code>, <code>median</code>, <code>p75</code>, <code>p90</code>), sample standard deviation with Bessel's correction (<code>n − 1</code>, bounded <code>[0, 1/√2]</code> for <code>[0, 1]</code> scores), and <code>[min, max]</code> box-plot whiskers.</li>
 <li><strong>Label intervals:</strong> Only explicit closed active intervals <code>[start, end)</code> are summarized; inactive states and trailing unfinished labels are excluded. Manual labels represent experimental annotations, not independently verified ground truth.</li>
-<li><strong>Exploratory correlation:</strong> Pairwise Pearson correlation aligns asynchronous streams via non-overlapping 1-second bins (bin arithmetic mean) containing actual measurements from both sensors (minimum {MIN_PAIRED_BINS} paired bins, non-constant variance, binned per visit for location scopes).</li>
+<li><strong>Exploratory correlation:</strong> Pairwise Pearson correlation aligns asynchronous streams via non-overlapping 1-second bins (bin arithmetic mean) containing actual measurements from both sensors (minimum {MIN_PAIRED_BINS} paired bins, non-constant variance, binned per visit for location scopes). Cross-sensor correlation requires at least 2 sensors and is unavailable for single-sensor recordings.</li>
 <li><strong>Cross-experiment comparison:</strong> Matches sensors strictly by canonical <code>entity_id</code>, reports recording-level summaries separately without pooling raw measurement events, and does not certify experimental independence.</li>
 </ul>
 </section>
@@ -423,7 +446,7 @@ def render_diagnostics_html(diag, sensors_meta):
         ov_txt = '; '.join(f'<a href="/sessions/{o["id"]}">{esc(o["name"])}</a> ({o["overlap_seconds"]:.1f}s overlap)' for o in diag['overlapping_sessions'])
         items.append(('warn', 'Warning', f"Potentially overlapping experiment time range(s) with matching sensor configuration: {ov_txt}. Overlapping exports must not be treated as independent experimental evidence; conversely, non-overlapping exports alone do not establish experimental independence."))
     else:
-        items.append(('ok', 'Time-range check', 'No overlapping imported experiments detected for this 3-sensor configuration. Non-overlapping exports alone do not establish experimental independence.'))
+        items.append(('ok', 'Time-range check', f'No overlapping imported experiments detected for this {len(sensors_meta)}-sensor configuration. Non-overlapping exports alone do not establish experimental independence.'))
 
     html_items = ''.join(
         f'<div class="diag-item {"warn" if sev == "warn" else ("err" if sev == "err" else "")}"><span class="badge {"warn" if sev == "warn" else ("err" if sev == "err" else "")}">{esc(label)}</span>{msg}</div>'
@@ -509,20 +532,23 @@ def render_visits_html(analysis):
 
 
 @app.get('/sessions/{sid}/timeline')
-def session_timeline(sid: int, start: float | None = None, end: float | None = None, max_points: int = 4000):
+def session_timeline(sid: int, start: float | None = None, end: float | None = None, max_points: int = MAX_TIMELINE_POINTS_PER_SENSOR):
     if start is not None and not math.isfinite(start):
         raise HTTPException(400, 'Invalid start timestamp.')
     if end is not None and not math.isfinite(end):
         raise HTTPException(400, 'Invalid end timestamp.')
     if start is not None and end is not None and start > end:
         raise HTTPException(400, 'start must not exceed end.')
-    max_points = max(100, min(20000, max_points))
+    max_points = max(MIN_TIMELINE_POINTS_PER_SENSOR, min(20000, max_points))
     with closing(db()) as conn:
         s = conn.execute('SELECT id, name, label_entity FROM sessions WHERE id=?', (sid,)).fetchone()
         if not s:
             raise HTTPException(404, 'Experiment not found')
         labels = conn.execute('SELECT ts, room FROM labels WHERE session_id=? ORDER BY ts, rowid', (sid,)).fetchall()
         sensors = conn.execute('SELECT entity, COUNT(*) AS n, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM samples WHERE session_id=? GROUP BY entity ORDER BY entity', (sid,)).fetchall()
+        sensor_count = len(sensors)
+        aggregate_per_sensor = max(MIN_TIMELINE_POINTS_PER_SENSOR, MAX_TIMELINE_TOTAL_POINTS // max(1, sensor_count))
+        effective_max_points = min(max_points, aggregate_per_sensor)
         aliases = load_aliases(conn, [r['entity'] for r in sensors])
         bounds = [r['ts'] for r in labels] + [r['min_ts'] for r in sensors if r['min_ts'] is not None] + [r['max_ts'] for r in sensors if r['max_ts'] is not None]
         domain_start = min(bounds) if bounds else None
@@ -538,7 +564,7 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
                 clauses.append('ts<=?')
                 params.append(end)
             rows = conn.execute(f'SELECT ts, score FROM samples WHERE {" AND ".join(clauses)} ORDER BY ts, rowid', params).fetchall()
-            points, is_ds = downsample_min_max(rows, max_points)
+            points, is_ds = downsample_min_max(rows, effective_max_points)
             alias = aliases.get(sensor['entity'])
             series.append({
                 'node': idx,
@@ -566,6 +592,7 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
         'session_id': s['id'],
         'name': s['name'],
         'label_entity': s['label_entity'],
+        'sensor_count': sensor_count,
         'domain_start': domain_start,
         'domain_end': domain_end,
         'window_start': start if start is not None else domain_start,
@@ -574,7 +601,10 @@ def session_timeline(sid: int, start: float | None = None, end: float | None = N
         'downsampling_method': 'min_max_envelope' if downsampled else None,
         'total_samples': sum(item['total_samples'] for item in series),
         'displayed_samples': sum(item['displayed_samples'] for item in series),
-        'max_points_per_sensor': max_points,
+        'max_points_per_sensor': effective_max_points,
+        'requested_max_points_per_sensor': max_points,
+        'max_total_points': MAX_TIMELINE_TOTAL_POINTS,
+        'adaptive_budget_applied': effective_max_points < max_points,
         'series': series,
         'closed_intervals': intervals,
         'open_label': open_label,
@@ -680,7 +710,8 @@ def compare_page(ids: list[str] = Query(default=[])):
         all_rows = conn.execute(
             'SELECT s.id, s.name, s.imported, '
             '(SELECT COUNT(*) FROM samples WHERE session_id=s.id) AS n, '
-            '(SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l '
+            '(SELECT COUNT(*) FROM labels WHERE session_id=s.id) AS l, '
+            '(SELECT COUNT(DISTINCT entity) FROM samples WHERE session_id=s.id) AS sc '
             'FROM sessions s ORDER BY id DESC'
         ).fetchall()
 
@@ -701,7 +732,7 @@ def compare_page(ids: list[str] = Query(default=[])):
         checks = ''.join(
             f'<label class="cmp-item"><input type="checkbox" name="ids" value="{r["id"]}"{" checked" if r["id"] in selected_set else ""}>'
             f'<span class="cmp-item-meta"><strong>{esc(r["name"])}</strong>'
-            f'<span class="muted">{esc(r["imported"])} · {r["n"]:,} measurements · {r["l"]:,} labels</span></span></label>'
+            f'<span class="muted">{esc(r["imported"])} · {r["sc"]} sensor{"s" if r["sc"] != 1 else ""} · {r["n"]:,} measurements · {r["l"]:,} labels</span></span></label>'
             for r in all_rows
         )
         picker_html = (
@@ -731,9 +762,12 @@ def compare_page(ids: list[str] = Query(default=[])):
             )
             start_txt = esc(fmt_time(s['domain_start'])) if s['domain_start'] is not None else '—'
             end_txt = esc(fmt_time(s['domain_end'])) if s['domain_end'] is not None else '—'
-            sensors_col = '<br>'.join(
-                f'<code>{esc(se["entity"])}</code>' + (f' ({esc(se["alias"])})' if se['alias'] else '')
-                for se in s['sensors']
+            sensors_col = (
+                f'<div><span class="badge">{s["sensor_count"]} sensor{"s" if s["sensor_count"] != 1 else ""}</span></div>'
+                + '<br>'.join(
+                    f'<code>{esc(se["entity"])}</code>' + (f' ({esc(se["alias"])})' if se['alias'] else '')
+                    for se in s['sensors']
+                )
             )
             summary_row_list.append(
                 f'<tr><td><a href="/sessions/{s["session_id"]}">{esc(s["name"])}</a>{overlap_badge}</td>'
@@ -751,7 +785,8 @@ def compare_page(ids: list[str] = Query(default=[])):
         diag_items = []
         if rd['matching_sensors']:
             canon_codes = ', '.join(f'<code>{esc(c["entity"])}</code>' for c in comparison['canonical_sensors'])
-            diag_items.append(('ok', 'Sensor configuration', f'All selected experiments share the same 3 canonical sensor entity IDs: {canon_codes}.'))
+            n_canon = len(comparison['canonical_sensors'])
+            diag_items.append(('ok', 'Sensor configuration', f'All selected experiments share the same {n_canon} canonical sensor entity ID{"s" if n_canon != 1 else ""}: {canon_codes}.'))
         else:
             cfg_desc = '; '.join(
                 f"{', '.join(esc(s['name']) for s in cfg['sessions'])} → [{', '.join(f'<code>{esc(e)}</code>' for e in cfg['entities'])}]"
@@ -827,7 +862,7 @@ def compare_page(ids: list[str] = Query(default=[])):
 <p class="muted">Exploratory assessment of coverage, configuration parity, overlaps, and boundary caveats. CSI Lab does not certify experimental independence, rank locations, calculate localization accuracy, or compute a composite reliability score.</p>
 <div class="diag-list">{diag_html}</div>
 </section>'''
-        scripts = '<script src="/static/compare.js" defer></script>'
+        scripts = '<script src="/static/palette.js" defer></script><script src="/static/compare.js" defer></script>'
 
     return page(
         'Compare experiments',
@@ -904,7 +939,7 @@ def session(sid: int, tab: str = 'overview'):
         f'<p class="muted">Invalid selected records: {s["invalid"]:,} · Ignored unrelated records: {s["ignored"]:,}. Percentiles and standard deviation are computed from original SQLite measurements (event-weighted across recorded state changes, not time-weighted continuous signals).</p>'
         f'<div class="scroll"><table><thead><tr><th>Sensor</th><th class="num">Records</th><th>First reading</th><th>Last reading</th><th class="num">Mean</th><th class="num">Median</th><th class="num">SD</th></tr></thead><tbody>{nodes}</tbody></table></div></section>'
     )
-    no_visits_row = '<tr><td colspan="6">No closed labeled visits.</td></tr>'
+    no_visits_row = f'<tr><td colspan="{3 + len(sensors_meta)}">No closed labeled visits.</td></tr>'
     location_coverage_section = (
         f'<section class="panel"><h2>Location coverage</h2>'
         f'<p class="muted">Only closed manual label intervals are included. Columns show recorded measurements within those intervals.</p>'
@@ -912,7 +947,7 @@ def session(sid: int, tab: str = 'overview'):
         f'<tbody>{room_rows or no_visits_row}</tbody></table></div></section>'
     )
 
-    timeline_section = f'''<section class="panel" id="timeline-panel" data-session-id="{sid}"><h2>Signal timeline</h2><p class="muted">Processed Home Assistant movement scores (0–1, not raw CSI). Scroll or pinch to zoom, drag to pan, and hover or tap to inspect recorded state-change timestamps. Labels reflect manual experimental annotations rather than independently verified ground truth.</p><div class="tl-controls"><div class="tl-btn-group"><button type="button" class="tl-btn" id="tl-zoom-in" title="Zoom in (+)">Zoom in +</button><button type="button" class="tl-btn" id="tl-zoom-out" title="Zoom out (-)">Zoom out −</button><button type="button" class="tl-btn" id="tl-pan-left" title="Pan left (Left Arrow)">← Pan</button><button type="button" class="tl-btn" id="tl-pan-right" title="Pan right (Right Arrow)">Pan →</button><button type="button" class="tl-btn" id="tl-reset" title="Reset zoom (0)">Reset zoom</button></div><span class="tl-range" id="timeline-range"></span></div><div class="tl-legend" id="timeline-legend"></div><p class="note timeline-status" id="timeline-status">Loading timeline data…</p><div class="tl-wrap" id="timeline-wrap"><canvas id="timeline-canvas" tabindex="0" aria-label="Interactive movement score timeline"></canvas><div class="tl-tooltip" id="timeline-tooltip" hidden></div></div><p class="muted"><small>Gaps show intervals with no recorded state changes (steady state or unrecorded interval), not proven sensor failure. Missing measurements are not interpolated.</small></p></section>'''
+    timeline_section = f'''<section class="panel" id="timeline-panel" data-session-id="{sid}"><h2>Signal timeline</h2><p class="muted">Processed Home Assistant movement scores (0–1, not raw CSI). Scroll or pinch to zoom, drag to pan, and hover or tap to inspect recorded state-change timestamps. Labels reflect manual experimental annotations rather than independently verified ground truth.</p><div class="tl-controls"><div class="tl-btn-group"><button type="button" class="tl-btn" id="tl-zoom-in" title="Zoom in (+)">Zoom in +</button><button type="button" class="tl-btn" id="tl-zoom-out" title="Zoom out (-)">Zoom out −</button><button type="button" class="tl-btn" id="tl-pan-left" title="Pan left (Left Arrow)">← Pan</button><button type="button" class="tl-btn" id="tl-pan-right" title="Pan right (Right Arrow)">Pan →</button><button type="button" class="tl-btn" id="tl-reset" title="Reset zoom (0)">Reset zoom</button><button type="button" class="tl-btn" id="tl-show-all">Show all</button><button type="button" class="tl-btn" id="tl-hide-all">Hide all</button></div><span class="tl-range" id="timeline-range"></span></div><div class="tl-legend" id="timeline-legend"></div><p class="note timeline-status" id="timeline-status">Loading timeline data…</p><div class="tl-wrap" id="timeline-wrap"><canvas id="timeline-canvas" tabindex="0" aria-label="Interactive movement score timeline"></canvas><div class="tl-tooltip" id="timeline-tooltip" hidden></div></div><p class="muted"><small>Gaps show intervals with no recorded state changes (steady state or unrecorded interval), not proven sensor failure. Missing measurements are not interpolated.</small></p></section>'''
 
     profiles_section = '<section class="panel" id="profiles-panel"><h2>Location signal profiles</h2><p class="muted">Descriptive distributions over recorded state-change events (not uniformly sampled or time-weighted statistics of a continuous signal). Higher movement scores do not establish physical proximity.</p><div id="profiles-root"><p class="muted">Loading location profiles…</p></div></section>'
     distribution_section = '<section class="panel" id="distribution-panel"><h2>Sensor distribution comparison</h2><p class="muted">Compare per-sensor score spread within the full experiment or a selected closed manual label interval. Values summarize recorded state-change events rather than time-weighted continuous signals. Boxes show 25th–75th percentiles with median; whiskers extend to observed minimum and maximum (no outlier clipping). Percentiles use Hyndman-Fan Type 7 linear interpolation; standard deviation uses sample n−1 (maximum 1/√2 ≈ 0.707 for [0, 1] values).</p><div id="distribution-root"><p class="muted">Loading sensor distributions…</p></div></section>'
@@ -920,9 +955,10 @@ def session(sid: int, tab: str = 'overview'):
     diagnostics_section = render_diagnostics_html(diag, sensors_meta)
     visits_section = render_visits_html(analysis)
 
+    node_fallback_range = f'Node 1–{len(sensors_meta)}' if len(sensors_meta) > 1 else 'Node 1'
     settings_section = (
         f'<section class="panel"><h2>Optional local sensor aliases</h2>'
-        f'<p class="muted">Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to Node 1–3.</p>'
+        f'<p class="muted">Aliases are stored locally and globally keyed by canonical entity ID in SQLite (<code>sensor_aliases</code>), apply across experiments sharing those entity IDs, and are retained independently when individual experiments are deleted. Clear an alias field and save to remove it and fall back to {node_fallback_range}.</p>'
         f'<form action="/sessions/{sid}/aliases" method="post"><input type="hidden" name="token" value="{CSRF}"><div class="alias-grid">{alias_fields}</div><button type="submit">Save aliases</button></form></section>'
         f'<section class="panel"><h2>Data retention</h2>'
         f'<p class="muted">Imported measurements and labels are stored locally in SQLite without keeping the original CSV file. Deleting an experiment removes its rows from the active SQLite database (<code>ON DELETE CASCADE</code>), while canonical sensor aliases in <code>sensor_aliases</code> persist unless cleared above. SQLite deletion is not guaranteed secure erasure from filesystem snapshots or volume backups.</p></section>'
@@ -946,10 +982,10 @@ def session(sid: int, tab: str = 'overview'):
     return page(
         s['name'],
         f'''<a href="/">← Experiments</a><h1>{esc(s['name'])}</h1><p class="muted">Imported {esc(s['imported'])} · Labels: <code>{esc(s['label_entity'])}</code></p>'''
-        f'''<div class="metrics"><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['overall']['count'] for r in sensors_meta):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(locations)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(visits)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(loc['total_duration_s'] for loc in locations):.1f}s</strong></div></div>'''
+        f'''<div class="metrics"><div class="metric"><span class="muted">Sensors</span><strong>{len(sensors_meta)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['overall']['count'] for r in sensors_meta):,}</strong></div><div class="metric"><span class="muted">Labeled locations</span><strong>{len(locations)}</strong></div><div class="metric"><span class="muted">Closed visits</span><strong>{len(visits)}</strong></div><div class="metric"><span class="muted">Labeled time</span><strong>{sum(loc['total_duration_s'] for loc in locations):.1f}s</strong></div></div>'''
         f'''<p class="note">This release evaluates data availability and descriptive signal characteristics, not localization accuracy. Counts are recorded state changes, not a fixed sample rate. A first label at the start of an export may be a snapshot of an earlier state.</p>{warning}'''
         f'''<div id="session-tabs"><div class="tablist" role="tablist" aria-label="Experiment workspace">{tab_buttons}</div>{panels_html}</div>''',
-        scripts='<script src="/static/tabs.js" defer></script><script src="/static/timeline.js" defer></script><script src="/static/analysis.js" defer></script>',
+        scripts='<script src="/static/palette.js" defer></script><script src="/static/tabs.js" defer></script><script src="/static/timeline.js" defer></script><script src="/static/analysis.js" defer></script>',
         active_nav='experiments',
     )
 

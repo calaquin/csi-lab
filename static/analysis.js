@@ -17,26 +17,39 @@
   }
 
   function getPalette() {
-    if (isDark()) {
-      return {
-        bg: '#141c25',
-        grid: 'rgba(161, 174, 190, 0.16)',
-        axis: '#6b7d91',
-        ink: '#e7edf4',
-        muted: '#a1aebe',
-        sensors: ['#56B4E9', '#E69F00', '#D494FF'],
-        boxFillAlpha: '0.28'
-      };
+    if (window.CSISensorPalette) {
+      return window.CSISensorPalette.getThemePalette();
+    }
+    var dark = isDark();
+    return {
+      dark: dark,
+      bg: dark ? '#141c25' : '#fbfcfd',
+      grid: dark ? 'rgba(161, 174, 190, 0.16)' : 'rgba(23, 32, 44, 0.10)',
+      axis: dark ? '#6b7d91' : '#8b99ab',
+      ink: dark ? '#e7edf4' : '#17202c',
+      muted: dark ? '#a1aebe' : '#5a6678',
+      sensors: dark ? ['#56B4E9', '#E69F00', '#D494FF'] : ['#0072B2', '#D55E00', '#7A3E9D'],
+      boxFillAlpha: dark ? '0.28' : '0.22'
+    };
+  }
+
+  function getSensorStyle(idx, palette) {
+    if (window.CSISensorPalette) {
+      return window.CSISensorPalette.getSensorStyle(idx, palette.dark);
     }
     return {
-      bg: '#fbfcfd',
-      grid: 'rgba(23, 32, 44, 0.10)',
-      axis: '#8b99ab',
-      ink: '#17202c',
-      muted: '#5a6678',
-      sensors: ['#0072B2', '#D55E00', '#7A3E9D'],
-      boxFillAlpha: '0.22'
+      color: palette.sensors[idx % palette.sensors.length],
+      dash: [],
+      patternName: 'solid'
     };
+  }
+
+  function applySwatch(el, style) {
+    if (window.CSISensorPalette) {
+      window.CSISensorPalette.applySwatchStyle(el, style);
+    } else if (el && style) {
+      el.style.backgroundColor = style.color;
+    }
   }
 
   function hexToRgba(hex, alpha) {
@@ -66,7 +79,7 @@
     wrap.className = 'sensor-hdr';
     var dot = document.createElement('span');
     dot.className = 'sensor-dot';
-    dot.style.backgroundColor = palette.sensors[idx % palette.sensors.length];
+    applySwatch(dot, getSensorStyle(idx, palette));
     var txt = document.createElement('span');
     txt.textContent = sensor.display_name;
     wrap.appendChild(dot);
@@ -261,7 +274,8 @@
     var palette = getPalette();
     var rect = canvas.parentElement.getBoundingClientRect();
     var width = Math.max(280, Math.floor(rect.width));
-    var height = 220;
+    var sensors = state.analysis.sensors;
+    var height = Math.max(160, 56 + sensors.length * 40);
     var dpr = window.devicePixelRatio || 1;
     canvas.width = Math.floor(width * dpr);
     canvas.height = Math.floor(height * dpr);
@@ -301,13 +315,13 @@
     ctx.strokeStyle = palette.axis;
     ctx.strokeRect(left + 0.5, top + 0.5, plotW, plotH);
 
-    var sensors = state.analysis.sensors;
     var rowH = plotH / Math.max(1, sensors.length);
 
     sensors.forEach(function (s, idx) {
       var st = scopeData.sensors[idx];
       var cy = top + rowH * (idx + 0.5);
-      var color = palette.sensors[idx % palette.sensors.length];
+      var style = getSensorStyle(idx, palette);
+      var color = style.color;
 
       ctx.fillStyle = palette.ink;
       ctx.font = '600 12px system-ui, sans-serif';
@@ -332,8 +346,10 @@
       var boxHalf = Math.min(16, rowH * 0.28);
 
       // Whiskers: min to max
+      ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.75;
+      ctx.setLineDash(style.dash);
       ctx.beginPath();
       ctx.moveTo(xMin, cy);
       ctx.lineTo(xMax, cy);
@@ -350,6 +366,7 @@
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.75;
       ctx.strokeRect(xP25, cy - boxHalf, boxW, boxHalf * 2);
+      ctx.restore();
 
       // Median line
       ctx.strokeStyle = palette.ink;
@@ -435,7 +452,7 @@
       hdr.className = 'sensor-hdr';
       var dot = document.createElement('span');
       dot.className = 'sensor-dot';
-      dot.style.backgroundColor = palette.sensors[idx % palette.sensors.length];
+      applySwatch(dot, getSensorStyle(idx, palette));
       var nameTxt = document.createElement('strong');
       nameTxt.textContent = s.display_name;
       hdr.appendChild(dot);
@@ -477,6 +494,16 @@
     if (!corrRoot || !state.analysis) return;
     var a = state.analysis;
     corrRoot.textContent = '';
+
+    if (a.sensors.length < 2) {
+      var unavailMsg = document.createElement('p');
+      unavailMsg.className = 'note';
+      unavailMsg.textContent = (a.correlations && a.correlations.overall && a.correlations.overall.unavailable_reason)
+        ? a.correlations.overall.unavailable_reason
+        : 'Cross-sensor correlation requires at least 2 movement-score sensors and is unavailable for single-sensor recordings.';
+      corrRoot.appendChild(unavailMsg);
+      return;
+    }
 
     var palette = getPalette();
     var toolbar = document.createElement('div');
@@ -536,7 +563,7 @@
       hdr.className = 'sensor-hdr';
       var dot = document.createElement('span');
       dot.className = 'sensor-dot';
-      dot.style.backgroundColor = palette.sensors[i % palette.sensors.length];
+      applySwatch(dot, getSensorStyle(i, palette));
       var lbl = document.createElement('span');
       lbl.textContent = si.display_name;
       hdr.appendChild(dot);

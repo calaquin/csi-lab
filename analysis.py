@@ -28,6 +28,10 @@ import math
 
 INACTIVE = {'not training', 'unknown', 'unavailable', ''}
 
+# Centralized sensor-count limits
+MIN_SENSORS = 1
+MAX_SENSORS = 16
+
 # Documented analysis thresholds
 MIN_PAIRED_BINS = 20
 EXTENDED_GAP_SECONDS = 30.0
@@ -136,60 +140,107 @@ def pairwise_correlation(points_by_entity, entities, min_paired_bins=MIN_PAIRED_
     dicts), each visit is binned independently as (visit_idx, floor(ts)) so
     separate visits can never contribute measurements to the same paired bin.
     """
+    n = len(entities)
+    if n < 2:
+        return {
+            'bin_seconds': 1,
+            'min_paired_bins': min_paired_bins,
+            'available': False,
+            'unavailable_reason': (
+                'Cross-sensor correlation requires at least 2 movement-score sensors; '
+                f'this recording has {n} sensor.'
+            ),
+            'matrix': [],
+        }
+
     if visit_slices is not None:
         bins_map = {e: {} for e in entities}
         for v_idx, v_map in enumerate(visit_slices):
             for e in entities:
-                bins_map[e].update(_bin_1s_means(v_map.get(e, []), group_id=v_idx))
+                pts = v_map.get(e)
+                if pts:
+                    bins_map[e].update(_bin_1s_means(pts, group_id=v_idx))
     else:
         bins_map = {e: _bin_1s_means(points_by_entity.get(e, []), group_id=0) for e in entities}
-    matrix = []
-    for ei in entities:
-        row = []
-        bi = bins_map[ei]
-        for ej in entities:
-            bj = bins_map[ej]
+
+    matrix = [[None] * n for _ in range(n)]
+    for i in range(n):
+        bi = bins_map[entities[i]]
+        for j in range(i, n):
+            bj = bins_map[entities[j]]
+            if i == j:
+                m = len(bi)
+                if m < min_paired_bins:
+                    cell = {
+                        'r': None,
+                        'pairs': m,
+                        'status': 'unavailable',
+                        'reason': 'insufficient_pairs',
+                    }
+                else:
+                    vals = list(bi.values())
+                    mx = sum(vals) / m
+                    sxx = sum((x - mx) ** 2 for x in vals)
+                    if sxx <= 1e-12:
+                        cell = {
+                            'r': None,
+                            'pairs': m,
+                            'status': 'unavailable',
+                            'reason': 'constant_values',
+                        }
+                    else:
+                        cell = {
+                            'r': 1.0,
+                            'pairs': m,
+                            'status': 'ok',
+                            'reason': None,
+                        }
+                matrix[i][j] = cell
+                continue
+
             if len(bi) <= len(bj):
                 common = [b for b in bi if b in bj]
             else:
                 common = [b for b in bj if b in bi]
             m = len(common)
             if m < min_paired_bins:
-                row.append({
+                cell = {
                     'r': None,
                     'pairs': m,
                     'status': 'unavailable',
                     'reason': 'insufficient_pairs',
-                })
-                continue
+                }
+            else:
+                xs = [bi[b] for b in common]
+                ys = [bj[b] for b in common]
+                mx = sum(xs) / m
+                my = sum(ys) / m
+                sxx = sum((x - mx) ** 2 for x in xs)
+                syy = sum((y - my) ** 2 for y in ys)
+                if sxx <= 1e-12 or syy <= 1e-12:
+                    cell = {
+                        'r': None,
+                        'pairs': m,
+                        'status': 'unavailable',
+                        'reason': 'constant_values',
+                    }
+                else:
+                    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+                    r_val = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+                    cell = {
+                        'r': float(r_val),
+                        'pairs': m,
+                        'status': 'ok',
+                        'reason': None,
+                    }
+            matrix[i][j] = cell
+            matrix[j][i] = dict(cell)
 
-            xs = [bi[b] for b in common]
-            ys = [bj[b] for b in common]
-            mx = sum(xs) / m
-            my = sum(ys) / m
-            sxx = sum((x - mx) ** 2 for x in xs)
-            syy = sum((y - my) ** 2 for y in ys)
-            if sxx <= 1e-12 or syy <= 1e-12:
-                row.append({
-                    'r': None,
-                    'pairs': m,
-                    'status': 'unavailable',
-                    'reason': 'constant_values',
-                })
-                continue
-
-            sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            r_val = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
-            row.append({
-                'r': float(r_val),
-                'pairs': m,
-                'status': 'ok',
-                'reason': None,
-            })
-        matrix.append(row)
     return {
         'bin_seconds': 1,
         'min_paired_bins': min_paired_bins,
+        'available': True,
+        'unavailable_reason': None,
         'matrix': matrix,
     }
 
@@ -487,7 +538,7 @@ def analyze_experiment(
                 'low_sample_sensors': low_sensors,
             })
 
-    # Overlapping sessions check (matching sorted 3-sensor configuration)
+    # Overlapping sessions check (matching sorted sensor configuration)
     canonical_tuple = tuple(sorted(entities))
     overlapping_sessions = []
     if domain_start is not None and domain_end is not None:
@@ -529,6 +580,7 @@ def analyze_experiment(
         'session_id': session_meta['id'],
         'name': session_meta['name'],
         'label_entity': session_meta['label_entity'],
+        'sensor_count': len(sensors),
         'sensors': sensors,
         'locations': locations,
         'visits': visits,
@@ -634,6 +686,7 @@ def compare_experiments(analyses):
             'closed_visit_count': len(a['visits']),
             'total_labeled_duration_s': sum(loc['total_duration_s'] for loc in a['locations']),
             'canonical_entities': canonical_entities,
+            'sensor_count': len(sensors),
             'sensors': [
                 {
                     'entity': s['entity'],

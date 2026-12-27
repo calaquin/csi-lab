@@ -1,4 +1,5 @@
 import time
+import tracemalloc
 from datetime import datetime, timezone
 
 import pytest
@@ -249,3 +250,103 @@ def test_compare_large_recordings_bounded_performance(tmp_path, monkeypatch):
     # Payload contains compact summaries, never raw 60k point lists
     assert len(res.content) < 50_000
     assert elapsed < 5.0
+
+
+@pytest.mark.parametrize('sensor_count', [1, 6, 16])
+def test_compare_compatible_variable_sensor_counts(tmp_path, monkeypatch, sensor_count):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / f'cmp_{sensor_count}.db'))
+    client = TestClient(app)
+
+    def make_csv(day, base):
+        lines = ['entity_id,state,last_changed', f'input_select.csi_training_location,Office,2026-12-{day:02d}T10:00:00Z']
+        for i in range(1, sensor_count + 1):
+            v = min(0.95, base + i * 0.02)
+            lines.append(f'sensor.n{i:02d}_movement_score,{v:.2f},2026-12-{day:02d}T10:00:{i:02d}Z')
+        lines.append(f'input_select.csi_training_location,Not Training,2026-12-{day:02d}T10:01:00Z')
+        return '\n'.join(lines).encode('utf-8')
+
+    id1 = int(_import_csv(client, 'Run A', make_csv(10, 0.10)).rsplit('/', 1)[-1])
+    id2 = int(_import_csv(client, 'Run B', make_csv(11, 0.50)).rsplit('/', 1)[-1])
+
+    data = client.get(f'/compare/data?ids={id1}&ids={id2}').json()
+    assert data['matching_sensors'] is True
+    assert len(data['canonical_sensors']) == sensor_count
+    assert [s['sensor_count'] for s in data['summaries']] == [sensor_count, sensor_count]
+
+    html_resp = client.get(f'/compare?ids={id1}&ids={id2}')
+    assert html_resp.status_code == 200
+    assert f'same {sensor_count} canonical sensor' in html_resp.text
+
+
+def test_compare_incompatible_different_sensor_counts_even_with_matching_aliases(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'cmp_incompat.db'))
+    client = TestClient(app)
+
+    csv_2 = b'''entity_id,state,last_changed
+input_select.csi_training_location,Office,2026-12-12T10:00:00Z
+sensor.a_movement_score,0.20,2026-12-12T10:00:01Z
+sensor.b_movement_score,0.40,2026-12-12T10:00:02Z
+input_select.csi_training_location,Not Training,2026-12-12T10:00:30Z
+'''
+    csv_3 = b'''entity_id,state,last_changed
+input_select.csi_training_location,Office,2026-12-13T10:00:00Z
+sensor.a_movement_score,0.30,2026-12-13T10:00:01Z
+sensor.b_movement_score,0.50,2026-12-13T10:00:02Z
+sensor.c_movement_score,0.70,2026-12-13T10:00:03Z
+input_select.csi_training_location,Not Training,2026-12-13T10:00:30Z
+'''
+    u2 = _import_csv(client, 'Two Sensors', csv_2)
+    u3 = _import_csv(client, 'Three Sensors', csv_3)
+    id2 = int(u2.rsplit('/', 1)[-1])
+    id3 = int(u3.rsplit('/', 1)[-1])
+
+    # Even if sensors share identical aliases across recordings, 2 vs 3 configurations must remain incompatible
+    client.post(f'{u2}/aliases', data={'token': CSRF, 'entity_1': 'sensor.a_movement_score', 'alias_1': 'Desk'})
+    client.post(f'{u3}/aliases', data={'token': CSRF, 'entity_3': 'sensor.c_movement_score', 'alias_3': 'Desk'})
+
+    data = client.get(f'/compare/data?ids={id2}&ids={id3}').json()
+    assert data['matching_sensors'] is False
+    assert data['canonical_sensors'] == []
+    assert len(data['repeatability_diagnostics']['distinct_configurations']) == 2
+    assert 'different canonical sensor' in data['unavailable_reason'].lower()
+
+
+def test_compare_five_large_sixteen_sensor_recordings_stress(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'cmp_5_16.db'))
+    client = TestClient(app)
+
+    # 5 recordings, each with 16 sensors and 16,000 samples (1,000 per sensor)
+    sids = []
+    for rec in range(5):
+        day = 15 + rec
+        lines = ['entity_id,state,last_changed', f'input_select.csi_training_location,Lab,2026-12-{day:02d}T10:00:00Z']
+        for i in range(1000):
+            hh = 10 + (i // 3600)
+            mm = (i % 3600) // 60
+            ss = i % 60
+            ts = f'2026-12-{day:02d}T{hh:02d}:{mm:02d}:{ss:02d}Z'
+            for s_idx in range(1, 17):
+                v = ((i + rec * 3 + s_idx) % 100) / 100.0
+                lines.append(f'sensor.s{s_idx:02d}_movement_score,{v:.2f},{ts}')
+        lines.append(f'input_select.csi_training_location,Not Training,2026-12-{day:02d}T12:00:00Z')
+        payload = '\n'.join(lines).encode('utf-8')
+        sids.append(int(_import_csv(client, f'Big16 {rec + 1}', payload).rsplit('/', 1)[-1]))
+
+    query = '&'.join(f'ids={sid}' for sid in sids)
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    res = client.get(f'/compare/data?{query}')
+    html_res = client.get(f'/compare?{query}')
+    elapsed = time.perf_counter() - t0
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert res.status_code == 200
+    assert html_res.status_code == 200
+    data = res.json()
+    assert data['matching_sensors'] is True
+    assert len(data['canonical_sensors']) == 16
+    assert len(data['summaries']) == 5
+    assert all(s['total_samples'] == 16000 for s in data['summaries'])
+    assert peak_bytes < 128 * 1024 * 1024
+    assert elapsed < 10.0

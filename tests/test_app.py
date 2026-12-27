@@ -1,5 +1,11 @@
 from fastapi.testclient import TestClient
-from app import app, parse_csv, CSRF
+from app import (
+    CSRF,
+    MAX_TIMELINE_TOTAL_POINTS,
+    app,
+    parse_csv,
+)
+from analysis import MAX_SENSORS, MIN_SENSORS
 import pytest
 
 CSV = b'''entity_id,state,last_changed
@@ -225,5 +231,162 @@ def test_timeline_near_row_limit_responsiveness(tmp_path, monkeypatch):
     assert tl['downsampled'] is True
     assert tl['displayed_samples'] <= 12000
     assert all(len(s['points']) <= 4000 for s in tl['series'])
+
+
+def _make_sensor_csv(sensor_names, rows_per_sensor=2, include_closed_visit=True):
+    lines = ['entity_id,state,last_changed']
+    if include_closed_visit:
+        lines.append('input_select.csi_training_location,Zone A,2026-12-23T12:00:00Z')
+    else:
+        lines.append('input_select.csi_training_location,Not Training,2026-12-23T12:00:00Z')
+    t_idx = 1
+    for r in range(rows_per_sensor):
+        for s_idx, name in enumerate(sensor_names):
+            sec = t_idx
+            hh = 12 + (sec // 3600)
+            mm = (sec % 3600) // 60
+            ss = sec % 60
+            val = ((r + s_idx) % 10) / 10.0
+            lines.append(f'sensor.{name}_movement_score,{val:.2f},2026-12-23T{hh:02d}:{mm:02d}:{ss:02d}Z')
+            t_idx += 1
+    if include_closed_visit:
+        sec = t_idx + 1
+        hh = 12 + (sec // 3600)
+        mm = (sec % 3600) // 60
+        ss = sec % 60
+        lines.append(f'input_select.csi_training_location,Not Training,2026-12-23T{hh:02d}:{mm:02d}:{ss:02d}Z')
+    return '\n'.join(lines).encode('utf-8')
+
+
+@pytest.mark.parametrize('sensor_count', [1, 2, 3, 6, 16])
+def test_variable_sensor_count_import_and_dynamic_ui(tmp_path, monkeypatch, sensor_count):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / f'lab_{sensor_count}.db'))
+    client = TestClient(app)
+
+    # Reverse input order to verify deterministic canonical entity_id sorting
+    names = [f's_{i:02d}' for i in range(sensor_count, 0, -1)]
+    csv_bytes = _make_sensor_csv(names, rows_per_sensor=3, include_closed_visit=True)
+    samples, label_entity, labels, intervals, invalid, ignored = parse_csv(csv_bytes)
+    assert len(samples) == sensor_count
+    assert list(samples.keys()) == [f'sensor.s_{i:02d}_movement_score' for i in range(1, sensor_count + 1)]
+    assert label_entity == 'input_select.csi_training_location'
+
+    resp = client.post(
+        '/import',
+        data={'name': f'{sensor_count}-sensor run', 'consent': 'yes', 'token': CSRF},
+        files={'file': ('exp.csv', csv_bytes, 'text/csv')},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    url = resp.headers['location']
+
+    home_html = client.get('/')
+    assert home_html.status_code == 200
+    assert f'<td class="num">{sensor_count}</td>' in home_html.text
+
+    page_html = client.get(url)
+    assert page_html.status_code == 200
+    assert f'<span class="muted">Sensors</span><strong>{sensor_count}</strong>' in page_html.text
+    assert f'{sensor_count}-sensor configuration' in page_html.text
+    assert '/static/palette.js' in page_html.text
+    assert 'id="tl-show-all"' in page_html.text
+    assert 'id="tl-hide-all"' in page_html.text
+    assert client.get('/static/palette.js').status_code == 200
+
+    tl = client.get(f'{url}/timeline').json()
+    assert tl['sensor_count'] == sensor_count
+    assert len(tl['series']) == sensor_count
+    assert [s['node'] for s in tl['series']] == list(range(1, sensor_count + 1))
+    assert [s['entity'] for s in tl['series']] == [f'sensor.s_{i:02d}_movement_score' for i in range(1, sensor_count + 1)]
+
+    an = client.get(f'{url}/analysis').json()
+    assert an['sensor_count'] == sensor_count
+    assert len(an['sensors']) == sensor_count
+
+
+def test_empty_visits_dynamic_colspan_for_variable_sensors(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'empty_visits.db'))
+    client = TestClient(app)
+
+    csv_6 = _make_sensor_csv([f's_{i:02d}' for i in range(1, 7)], rows_per_sensor=2, include_closed_visit=False)
+    url = client.post(
+        '/import',
+        data={'name': '6s no visits', 'consent': 'yes', 'token': CSRF},
+        files={'file': ('6s.csv', csv_6, 'text/csv')},
+        follow_redirects=False,
+    ).headers['location']
+    html_text = client.get(url).text
+    assert '<tr><td colspan="9">No closed labeled visits.</td></tr>' in html_text
+
+
+def test_reject_zero_seventeen_and_multiple_label_streams(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'reject.db'))
+    client = TestClient(app)
+
+    # 0 eligible sensors
+    zero_csv = b'''entity_id,state,last_changed
+input_select.csi_training_location,Lab,2026-12-23T12:00:00Z
+sensor.unrelated_temp,21.5,2026-12-23T12:00:01Z
+input_select.csi_training_location,Not Training,2026-12-23T12:00:10Z
+'''
+    with pytest.raises(ValueError, match=f'between {MIN_SENSORS} and {MAX_SENSORS}'):
+        parse_csv(zero_csv)
+    r0 = client.post('/import', data={'name': 'Zero', 'consent': 'yes', 'token': CSRF}, files={'file': ('z.csv', zero_csv, 'text/csv')})
+    assert r0.status_code == 400
+    assert 'No eligible Movement Score sensors' in r0.text
+
+    # 17 eligible sensors (must reject, never silently discard)
+    seventeen_csv = _make_sensor_csv([f's_{i:02d}' for i in range(1, MAX_SENSORS + 2)], rows_per_sensor=1)
+    with pytest.raises(ValueError, match=f'at most {MAX_SENSORS}'):
+        parse_csv(seventeen_csv)
+    r17 = client.post('/import', data={'name': 'Seventeen', 'consent': 'yes', 'token': CSRF}, files={'file': ('17.csv', seventeen_csv, 'text/csv')})
+    assert r17.status_code == 400
+    assert f'Found {MAX_SENSORS + 1} Movement Score sensors' in r17.text
+
+    # Multiple training-location label streams
+    multi_label_csv = b'''entity_id,state,last_changed
+sensor.s1_movement_score,0.2,2026-12-23T12:00:01Z
+input_select.csi_training_location,Lab,2026-12-23T12:00:00Z
+input_select.alt_csi_training_location,Lab,2026-12-23T12:00:02Z
+'''
+    with pytest.raises(ValueError, match='Found 2 CSI Training Location helpers'):
+        parse_csv(multi_label_csv)
+    rm = client.post('/import', data={'name': 'MultiLabel', 'consent': 'yes', 'token': CSRF}, files={'file': ('ml.csv', multi_label_csv, 'text/csv')})
+    assert rm.status_code == 400
+
+
+def test_timeline_adaptive_budget_for_sixteen_sensors(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'adaptive.db'))
+    client = TestClient(app)
+
+    # 16 sensors * 2,000 samples = 32,000 samples -> exceeds MAX_TIMELINE_TOTAL_POINTS (16,000)
+    lines = ['entity_id,state,last_changed', 'input_select.csi_training_location,Lab,2026-12-23T12:00:00Z']
+    for i in range(2000):
+        hh = 12 + (i // 3600)
+        mm = (i % 3600) // 60
+        ss = i % 60
+        ts = f'2026-12-23T{hh:02d}:{mm:02d}:{ss:02d}Z'
+        v = (i % 100) / 100.0
+        for s_idx in range(1, 17):
+            lines.append(f'sensor.n{s_idx:02d}_movement_score,{v:.2f},{ts}')
+    lines.append('input_select.csi_training_location,Not Training,2026-12-23T13:00:00Z')
+    payload = '\n'.join(lines).encode('utf-8')
+    assert len(payload) < 5 * 1024 * 1024
+
+    url = client.post(
+        '/import',
+        data={'name': '16s adaptive', 'consent': 'yes', 'token': CSRF},
+        files={'file': ('16s.csv', payload, 'text/csv')},
+        follow_redirects=False,
+    ).headers['location']
+
+    tl = client.get(f'{url}/timeline').json()
+    assert tl['sensor_count'] == 16
+    assert tl['total_samples'] == 32000
+    assert tl['downsampled'] is True
+    assert tl['adaptive_budget_applied'] is True
+    assert tl['max_points_per_sensor'] == MAX_TIMELINE_TOTAL_POINTS // 16
+    assert tl['displayed_samples'] <= MAX_TIMELINE_TOTAL_POINTS
+    assert all(len(s['points']) <= tl['max_points_per_sensor'] for s in tl['series'])
 
 

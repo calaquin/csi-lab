@@ -12,6 +12,18 @@
   }
 
   function getPalette() {
+    if (window.CSISensorPalette) {
+      var p = window.CSISensorPalette.getThemePalette();
+      return {
+        bg: p.bg,
+        grid: p.grid,
+        axis: p.axis,
+        ink: p.ink,
+        muted: p.muted,
+        bars: p.bars,
+        fillAlpha: p.compareFillAlpha
+      };
+    }
     if (isDark()) {
       return {
         bg: '#141c25',

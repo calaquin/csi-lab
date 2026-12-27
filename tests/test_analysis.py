@@ -1,13 +1,16 @@
 import math
 import sqlite3
 import time
+import tracemalloc
 from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from analysis import (
+    MAX_SENSORS,
     MIN_PAIRED_BINS,
+    MIN_SENSORS,
     analyze_experiment,
     pairwise_correlation,
     percentile_type7,
@@ -432,4 +435,182 @@ input_select.csi_training_location,Not Training,2026-12-24T12:00:10Z
     u2 = r2.headers['location']
     an2 = client.get(f'{u2}/analysis').json()
     assert an2['sensors'][0]['display_name'] == 'Hallway Sensor'
+
+
+def test_single_sensor_analysis_and_unavailable_correlation():
+    entities = ['sensor.solo_movement_score']
+    labels = [
+        (_ts(0), 'Desk'),
+        (_ts(30), 'Not Training'),
+    ]
+    pts = [(_ts(i) + 0.2, (i % 10) / 10.0) for i in range(1, 28)]
+    res = analyze_experiment(
+        session_meta={'id': 1, 'name': 'Solo', 'imported': 'now', 'label_entity': 'input_select.csi_training_location', 'invalid': 0, 'ignored': 0},
+        entities=entities,
+        points_by_entity={entities[0]: pts},
+        labels=labels,
+    )
+    assert res['sensor_count'] == 1
+    assert len(res['sensors']) == 1
+    assert res['sensors'][0]['overall']['count'] == 27
+    assert res['locations'][0]['sensors'][entities[0]]['count'] == 27
+
+    overall_corr = res['correlations']['overall']
+    assert overall_corr['available'] is False
+    assert overall_corr['matrix'] == []
+    assert 'at least 2' in overall_corr['unavailable_reason']
+
+    desk_corr = res['correlations']['by_location']['Desk']
+    assert desk_corr['available'] is False
+    assert desk_corr['matrix'] == []
+
+
+@pytest.mark.parametrize('n_sensors', [6, 16])
+def test_n_by_n_correlation_dimensions_symmetry_and_missing_sensors(n_sensors):
+    entities = [f'sensor.n{i:02d}_movement_score' for i in range(1, n_sensors + 1)]
+    labels = [
+        (_ts(0), 'Room A'),
+        (_ts(35), 'Room B'),
+        (_ts(55), 'Not Training'),
+    ]
+    points = {}
+    for idx, e in enumerate(entities):
+        pts = [(_ts(sec) + (idx * 0.03), ((sec + idx) % 20) / 20.0) for sec in range(1, 26)]
+        # Omit last sensor from Room B to verify missing-sensor tracking in large configurations
+        if idx < n_sensors - 1:
+            pts.append((_ts(40) + idx * 0.02, 0.4))
+        points[e] = pts
+
+    res = analyze_experiment(
+        session_meta={'id': 1, 'name': f'{n_sensors}s', 'imported': 'now', 'label_entity': 'input_select.csi_training_location', 'invalid': 0, 'ignored': 0},
+        entities=entities,
+        points_by_entity=points,
+        labels=labels,
+    )
+    assert res['sensor_count'] == n_sensors
+    overall = res['correlations']['overall']
+    assert overall['available'] is True
+    mat = overall['matrix']
+    assert len(mat) == n_sensors
+    assert all(len(row) == n_sensors for row in mat)
+    for i in range(n_sensors):
+        assert mat[i][i]['r'] == pytest.approx(1.0)
+        for j in range(i + 1, n_sensors):
+            assert mat[i][j] == mat[j][i]
+            assert mat[i][j]['status'] == 'ok'
+            expected_pairs = 26 if j < n_sensors - 1 else 25
+            assert mat[i][j]['pairs'] == expected_pairs
+
+    locs = {l['label']: l for l in res['locations']}
+    assert locs['Room B']['sensors'][entities[-1]]['count'] == 0
+    assert entities[-1] in res['diagnostics']['incomplete_visits'][0]['missing_sensors']
+
+
+def test_fractional_second_isolation_with_six_sensors():
+    entities = [f's{i}' for i in range(1, 7)]
+    labels = [
+        (_ts(10.0), 'Room A'),
+        (_ts(10.4), 'Not Training'),
+        (_ts(10.7), 'Room A'),
+        (_ts(35.0), 'Not Training'),
+    ]
+    pts = {e: [] for e in entities}
+    pts['s1'].append((_ts(10.2), 0.95))
+    pts['s6'].append((_ts(10.8), 0.05))
+    for sec in range(11, 30):  # 19 genuine paired seconds
+        v = (sec - 10) / 25.0
+        for idx, e in enumerate(entities):
+            pts[e].append((_ts(sec) + 0.05 * (idx + 1), v))
+
+    res = analyze_experiment(
+        session_meta={'id': 1, 'name': 'Frac6', 'imported': 'now', 'label_entity': 'input_select.csi_training_location', 'invalid': 0, 'ignored': 0},
+        entities=entities,
+        points_by_entity=pts,
+        labels=labels,
+    )
+    corr_a = res['correlations']['by_location']['Room A']
+    assert len(corr_a['matrix']) == 6
+    # Cross-visit second 10 must NOT pair s1 and s6; only 19 pairs -> unavailable
+    assert corr_a['matrix'][0][5]['pairs'] == 19
+    assert corr_a['matrix'][0][5]['status'] == 'unavailable'
+    assert corr_a['matrix'][0][5]['reason'] == 'insufficient_pairs'
+
+
+def test_alias_persistence_across_variable_sensor_counts(tmp_path, monkeypatch):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / 'alias_var.db'))
+    client = TestClient(app)
+
+    csv_6 = [
+        'entity_id,state,last_changed',
+        'input_select.csi_training_location,Hall,2026-12-23T12:00:00Z',
+    ] + [
+        f'sensor.n{i:02d}_movement_score,0.{i},2026-12-23T12:00:0{i}Z'
+        for i in range(1, 7)
+    ] + ['input_select.csi_training_location,Not Training,2026-12-23T12:00:20Z']
+
+    csv_1 = b'''entity_id,state,last_changed
+input_select.csi_training_location,Hall,2026-12-24T12:00:00Z
+sensor.n03_movement_score,0.55,2026-12-24T12:00:01Z
+input_select.csi_training_location,Not Training,2026-12-24T12:00:20Z
+'''
+    u6 = client.post('/import', data={'name': '6s', 'consent': 'yes', 'token': CSRF}, files={'file': ('6s.csv', '\n'.join(csv_6).encode('utf-8'), 'text/csv')}, follow_redirects=False).headers['location']
+    client.post(f'{u6}/aliases', data={'token': CSRF, 'entity_3': 'sensor.n03_movement_score', 'alias_3': 'Center Desk'}, follow_redirects=False)
+
+    u1 = client.post('/import', data={'name': '1s', 'consent': 'yes', 'token': CSRF}, files={'file': ('1s.csv', csv_1, 'text/csv')}, follow_redirects=False).headers['location']
+    an1 = client.get(f'{u1}/analysis').json()
+    assert an1['sensors'][0]['display_name'] == 'Center Desk'
+
+
+@pytest.mark.parametrize('sensor_count,rows_per_sensor', [
+    (1, 90000),
+    (3, 30000),
+    (6, 15000),
+    (16, 6000),  # 96,000 sample rows (near 100,000-row limit) + 16x16 correlation matrix
+])
+def test_stress_variable_sensor_counts_and_peak_memory(tmp_path, monkeypatch, sensor_count, rows_per_sensor):
+    monkeypatch.setenv('CSI_DB', str(tmp_path / f'stress_{sensor_count}.db'))
+    client = TestClient(app)
+
+    lines = ['entity_id,state,last_changed', 'input_select.csi_training_location,Lab,2026-12-23T00:00:00Z']
+    for i in range(rows_per_sensor):
+        hh = (i // 3600) % 24
+        mm = (i % 3600) // 60
+        ss = i % 60
+        ts = f'2026-12-23T{hh:02d}:{mm:02d}:{ss:02d}Z'
+        for s_idx in range(1, sensor_count + 1):
+            v = ((i + s_idx * 7) % 100) / 100.0
+            lines.append(f'sensor.s{s_idx:02d}_movement_score,{v:.2f},{ts}')
+    lines.append('input_select.csi_training_location,Not Training,2026-12-24T23:59:59Z')
+    payload = '\n'.join(lines).encode('utf-8')
+    assert len(payload) < 5 * 1024 * 1024
+
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    imp = client.post(
+        '/import',
+        data={'name': f'Stress {sensor_count}s', 'consent': 'yes', 'token': CSRF},
+        files={'file': ('stress.csv', payload, 'text/csv')},
+        follow_redirects=False,
+    )
+    assert imp.status_code == 303
+    url = imp.headers['location']
+
+    an_resp = client.get(f'{url}/analysis')
+    tl_resp = client.get(f'{url}/timeline')
+    elapsed = time.perf_counter() - t0
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert an_resp.status_code == 200
+    assert tl_resp.status_code == 200
+    an = an_resp.json()
+    assert an['sensor_count'] == sensor_count
+    assert sum(s['overall']['count'] for s in an['sensors']) == sensor_count * rows_per_sensor
+    if sensor_count == 1:
+        assert an['correlations']['overall']['available'] is False
+    else:
+        assert len(an['correlations']['overall']['matrix']) == sensor_count
+    # Peak Python allocation well below 256 MiB container limit and bounded runtime
+    assert peak_bytes < 128 * 1024 * 1024
+    assert elapsed < 15.0
 
