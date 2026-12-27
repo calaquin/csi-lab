@@ -34,8 +34,18 @@
 - **Timeline scalability & statistical limits**: Adaptive aggregate timeline response budget (`16,000` points across all series, preserving `4,000`/sensor for 1–4 sensors and scaling down per-sensor cap up to 16 sensors with full disclosure while leaving SQLite measurements intact). Single-sensor recordings report cross-sensor correlation as unavailable rather than showing misleading 1×1 results; multi-sensor recordings compute upper-triangle correlation pairs once and mirror symmetrically. Cross-experiment comparison enforces strict canonical sensor-set parity (partial sensor-set comparison remains out of scope).
 - **Resource limits & acceptance**: Verified under the hardened Docker profile (`read_only: true`, `mem_limit: 256m`, `pids_limit: 128`, `cap_drop: ALL`, `no-new-privileges:true`) with stress tests covering 1, 3, 6, and 16 sensors up to near 100,000 rows and 5 max-capacity 16-sensor recordings in `/compare`. Manual acceptance completed with `28/28` checks passed (including compatible and incompatible experiment comparisons, light mode, and browser console verification).
 
-## v0.3 — Next Planned Development Milestone
+## v0.3 — In Progress (`feature/v0.3-home-assistant`)
 
+### Phase 0.3A — Secure Home Assistant Connection Foundation
+- Independently testable Home Assistant WebSocket client (`home_assistant.py`) using pinned `websockets==17.4` (BSD-3-Clause, zero transitive dependencies) implementing only the documented `/api/websocket` authentication handshake (`auth_required` → `auth` → `auth_ok` / `auth_invalid` → clean close).
+- Operator-managed deployment configuration (`CSI_HA_URL`, `CSI_HA_TOKEN_FILE`, optional `CSI_HA_CA_FILE`, explicit private LAN opt-in `CSI_HA_ALLOW_INSECURE_LAN=1` strictly limited to literal RFC 1918 IPv4 and IPv6 ULA `fc00::/7` addresses, and dev-only `CSI_HA_ALLOW_INSECURE_LOOPBACK`) retaining HTTPS/WSS as preferred with mandatory TLS (`TLS 1.2+`, hostname verification), URL sanitization (no embedded credentials, queries, fragments, or unexpected paths), disabled HTTP redirects and proxy env vars, and server-side token file protection with zero SQLite/HTML/log exposure.
+- Responsive `/connections` workspace and `Connections` top-level navigation entry displaying integration configuration, sanitized server address, token-file status, transport security policy, TLS verification outcome, last explicit test timestamp/version/diagnostics, a persistent plaintext interception warning when unencrypted transport is configured, and a CSRF-protected `Test connection` button with single-flight concurrency limiting and zero automatic background or startup connections.
+- Optional Compose override example (`compose.home-assistant.example.yaml`) preserving the offline-only default deployment and hardened container constraints.
+
+### Phase 0.3B — Planned Sensor Discovery and Selection
+- Read-only discovery of eligible `sensor.*_movement_score` entities (1–16) and `input_select.*csi_training_location` helpers over an explicitly authenticated Home Assistant session, with operator/researcher selection controls and without live background recording, prediction, or Home Assistant state mutation.
+
+### Later v0.3 Milestones
 - Authenticated local access and explicit start/stop recording workflows with participant consent controls.
 - Offline feasibility evaluation using genuinely independent, multi-session recordings.
 - Any future predictive or classification work remains strictly out of scope until separate validation, privacy review, and explicit phase approval; always-on tracking and personal identification are not planned.

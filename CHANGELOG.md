@@ -2,6 +2,14 @@
 
 All notable changes to CSI Lab are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Home Assistant connection foundation (Phase 0.3A)**: Added `home_assistant.py` using pinned `websockets==17.4` (BSD-3-Clause) to perform an explicit, bounded `/api/websocket` authentication handshake (`auth_required` → `auth` → `auth_ok`/`auth_invalid` → clean close) with no event subscriptions, entity discovery, or state changes.
+- **Connections workspace (`/connections`)**: Added `Connections` navigation entry between `Compare` and `About`, responsive connection diagnostics page, `static/connections.js` double-submit guard, and CSRF-protected `POST /connections/test` endpoint with single-flight concurrency limiting.
+- **Operator configuration & deployment example**: Added support for `CSI_HA_URL`, `CSI_HA_TOKEN_FILE`, optional `CSI_HA_CA_FILE`, explicit private LAN plaintext opt-in `CSI_HA_ALLOW_INSECURE_LAN=1` (strictly restricted to literal RFC 1918 IPv4 and IPv6 ULA `fc00::/7` addresses with persistent `/connections` interception warning and no silent TLS downgrade), and dev-only `CSI_HA_ALLOW_INSECURE_LOOPBACK`; updated `Dockerfile` to copy `home_assistant.py`; and added `compose.home-assistant.example.yaml` while keeping default `compose.yaml` offline-only.
+- **Automated tests**: Added `tests/test_home_assistant.py` using a synthetic mock WebSocket server covering URL validation, TLS/CA verification, token redaction, redirects, proxy isolation, timeouts, oversized frames, concurrency limits, CSRF enforcement, and offline compatibility.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

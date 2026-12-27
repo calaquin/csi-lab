@@ -10,7 +10,7 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 
 ## Features and statistical conventions
 
-- **Navigation**: `Experiments` (`/`), `Compare` (`/compare`), and `About` (`/about`).
+- **Navigation**: `Experiments` (`/`), `Compare` (`/compare`), `Connections` (`/connections`), and `About` (`/about`).
 - **Experiment workspace** (`/sessions/{id}`): Six accessible tabs (`Overview`, `Timeline`, `Analysis`, `Visits`, `Diagnostics`, `Settings`) supporting `?tab=` direct links, keyboard navigation, and dynamic sensor counts (`1`–`16`).
 - **Deterministic sensor color & pattern convention** (`static/palette.js`): Sensors are ordered deterministically by canonical `entity_id` (`Node 1`–`Node N` fallback). A 16-color light/dark-theme palette preserves the original three sensor colors (`#0072B2`, `#D55E00`, `#7A3E9D` light; `#56B4E9`, `#E69F00`, `#D494FF` dark) for indices 1–3 and pairs colors with four line-dash patterns (`solid` for 1–4, `dashed` for 5–8, `dotted` for 9–12, `dash-dot` for 13–16) alongside readable names and entity IDs so charts never rely on color alone.
 - **Interactive signal timeline**: Native browser `<canvas>` view of all `1`–`16` movement-score streams (`0`–`1`) against UTC timestamps with individual trace toggles, `Show all` / `Hide all` controls, zoom/pan/reset, tooltips, gap breaks without interpolation, and disclosed visualization-only min/max envelope downsampling (up to `4,000` points/sensor capped at an aggregate `16,000`-point response budget).
@@ -18,6 +18,67 @@ CSI Lab stores valid measurements and label transitions in SQLite without modify
 - **Exploratory correlation**: Pairwise Pearson correlation aligns asynchronous streams into non-overlapping 1-second bins (`floor(ts)`, arithmetic mean per bin) using actual paired observations only (minimum `20` paired bins, non-constant variance, binned per visit for location scopes) across an `N × N` matrix. For single-sensor recordings (`N = 1`), cross-sensor correlation is reported as unavailable rather than showing misleading self-correlation.
 - **Cross-experiment comparison** (`/compare`): Compares 2–5 imported experiments offline, matching sensors strictly by canonical `entity_id` (requiring identical canonical sensor sets; partial sensor-set overlap is out of scope), keeping recording-level summaries separate without pooling raw events, and reporting repeatability diagnostics (single- vs. multi-recording locations, configuration differences, overlapping time ranges, duration/visit variation, missing sensor observations, and short/unfinished visits) without certifying independence or assigning composite scores.
 - **Optional sensor aliases**: Local aliases are stored globally by canonical `entity_id` in SQLite (`sensor_aliases`) and persist independently across experiments with different sensor counts or when individual experiments are deleted; clear an alias and save to revert to `Node 1`–`Node N`.
+
+## Home Assistant connection foundation (Phase 0.3A)
+
+On `feature/v0.3-home-assistant`, CSI Lab adds an operator-managed Home Assistant WebSocket connection and authentication verification foundation (`home_assistant.py` and `/connections`). **This phase establishes connectivity verification only**: it does not subscribe to events, discover sensors, read entity states, modify Home Assistant state, or record measurements.
+
+### Configuration variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `CSI_HA_URL` | Yes (for HA) | Base Home Assistant server URL (`https://host:8123` or `wss://host:8123` preferred; `http://` or `ws://` only when explicitly authorized for private LAN or loopback dev). Must not contain embedded credentials, query parameters, fragments, or unexpected paths. |
+| `CSI_HA_TOKEN_FILE` | Yes (for HA) | Path to a protected server-side file containing only the Home Assistant long-lived access token. |
+| `CSI_HA_CA_FILE` | Optional | Path to a PEM CA certificate bundle for trusting a private/self-signed Home Assistant Certificate Authority (used with `https://` / `wss://`). |
+| `CSI_HA_ALLOW_INSECURE_LAN` | Optional (opt-in) | Set to `1` to explicitly authorize plaintext `http://` or `ws://` connections to literal RFC 1918 private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or IPv6 unique-local (`fc00::/7`) addresses on a trusted local network. Public IPs, hostnames, and other reserved ranges remain rejected. |
+| `CSI_HA_ALLOW_INSECURE_LOOPBACK` | Dev tests only | Set to `1` only to permit plaintext `http://` or `ws://` for isolated loopback tests (`127.0.0.1`, `::1`, `localhost`). Never use for network hosts. |
+
+CSI Lab deterministically derives `<ws_scheme>://<host>[:<port>]/api/websocket` from `CSI_HA_URL`, disables HTTP redirects and environment-configured proxies (`HTTP_PROXY`/`HTTPS_PROXY`/`WS_PROXY`/`WSS_PROXY`/`ALL_PROXY`), and enforces bounded connection, authentication, close, and frame-size limits.
+
+### Protected secret-file deployment
+
+Default `compose.yaml` stays offline-only without requiring any Home Assistant configuration. To enable Home Assistant connectivity with Docker Compose, use the optional override [`compose.home-assistant.example.yaml`](compose.home-assistant.example.yaml):
+
+1. Create a host file containing only the token (no extra text or quotes) owned by container UID/GID `10001` with `0400` permissions:
+   ```sh
+   mkdir -p ./secrets
+   printf '%s\n' '<your-token>' > ./secrets/ha_token
+   chown 10001:10001 ./secrets/ha_token && chmod 0400 ./secrets/ha_token
+   ```
+2. Mount it read-only via Compose secrets (`CSI_HA_TOKEN_FILE=/run/secrets/ha_token`).
+3. Inside a Docker container, `127.0.0.1` / `localhost` refers to the container itself, not the Docker host—point `CSI_HA_URL` to your Home Assistant server's reachable HTTPS hostname or IP.
+
+Tokens are never stored in SQLite, browser storage, cookies, URLs, HTML, Docker build arguments, image layers, or application logs.
+
+### TLS, private CA, and private LAN plaintext option
+
+- **HTTPS/WSS preferred with mandatory verification**: Encrypted connections (`https://` / `wss://`) always enforce full certificate and hostname verification (`TLS 1.2+`) and never silently downgrade to plaintext. If your Home Assistant deployment uses a private CA or self-signed certificate, mount the CA certificate read-only and set `CSI_HA_CA_FILE`.
+- **Explicit private LAN plaintext opt-in (`CSI_HA_ALLOW_INSECURE_LAN=1`)**: Because Home Assistant commonly runs over HTTP on home networks, operators can explicitly authorize plaintext `http://` / `ws://` connections by setting `CSI_HA_ALLOW_INSECURE_LAN=1`. Plaintext LAN destinations are strictly restricted to literal RFC 1918 private IPv4 addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique-local addresses (`fc00::/7`); public Internet destinations, hostnames, and unrelated reserved ranges (such as link-local or CGNAT) are always rejected.
+- **Persistent plaintext warning**: Whenever plaintext transport is configured, `/connections` displays a persistent warning (`Unencrypted local network connection. Home Assistant credentials and transmitted data may be intercepted by other parties with access to the network.`) and distinguishes TLS verification requirements from verified TLS handshake outcomes.
+
+### Creating, rotating, and revoking Home Assistant tokens
+
+> **Security caveat:** A Home Assistant long-lived access token is a sensitive bearer credential that can authorize actions beyond CSI Lab's intended read-only workflow. It is **not** inherently read-only or scoped to `*_movement_score` entities. Use a dedicated non-administrator Home Assistant account when supported.
+
+- **Create**: In Home Assistant, open the dedicated user's **Profile → Security → Long-Lived Access Tokens → Create Token**, copy the token once, and write it directly to the protected `CSI_HA_TOKEN_FILE`.
+- **Rotate**: Generate a new token in Home Assistant, update `CSI_HA_TOKEN_FILE` atomically (preserving `10001:10001` and `0400`), run **Test connection** on `/connections` to confirm `auth_ok`, and then delete/revoke the old token in Home Assistant.
+- **Revoke**: Delete the token under **Profile → Security → Long-Lived Access Tokens** in Home Assistant and remove or zero out the local secret file.
+
+### Connection testing, troubleshooting, and auth boundary
+
+- **Explicit testing only**: CSI Lab never connects on startup or when opening `/connections`. Click **Test connection** (CSRF-protected `POST /connections/test`) to run a single bounded `/api/websocket` authentication handshake and close immediately. `/connections` shows whether the most recent test succeeded and closed cleanly—never a persistent `Connected` status.
+- **Distinction from CSI Lab user access**: Home Assistant authentication verifies CSI Lab's outbound WebSocket client against Home Assistant. It does **not** add user login or browser authentication to CSI Lab itself; keep CSI Lab bound to `127.0.0.1` via SSH tunneling.
+- **Common diagnostics**:
+  - *Integration not configured / Incomplete configuration*: Verify both `CSI_HA_URL` and `CSI_HA_TOKEN_FILE` are set.
+  - *Missing or unreadable credential file*: Verify file exists, is non-empty single-line UTF-8, and is readable by UID `10001` (`0400` owned by `10001:10001`).
+  - *Unsupported or insecure transport*: Ensure `CSI_HA_URL` uses `https://` (or `wss://`) without query parameters, fragments, embedded credentials, or extra paths. For plaintext HTTP on a private LAN, set `CSI_HA_ALLOW_INSECURE_LAN=1` and use a literal RFC 1918 IPv4 or IPv6 ULA (`fc00::/7`) address.
+  - *TLS verification failed*: Ensure the server certificate SAN matches the configured hostname/IP and set `CSI_HA_CA_FILE` if using a private CA.
+  - *Authentication rejected*: Confirm the token in `CSI_HA_TOKEN_FILE` has not been revoked or truncated.
+
+### Architectural decisions (Phase 0.3A)
+
+- **WebSocket library**: Pinned `websockets==17.4` (BSD-3-Clause, zero transitive dependencies, pure Python + optional wheels for Python 3.11/3.12) instead of implementing RFC 6455 manually.
+- **Operator-managed secret files**: Configuration uses server environment variables and read-only secret files rather than browser-editable destinations or SQLite token storage to prevent SSRF and credential persistence in the experiment database.
 
 ## Docker / Portainer deployment
 
@@ -33,7 +94,7 @@ This prototype has no application authentication. **Do not publish its port to t
 Remaining analytical and functional limitations:
 - **Event-weighted state-change statistics**: Home Assistant exports record state changes rather than fixed-rate samples; metrics summarize recorded state-change events, not time-weighted integrals of a continuous signal.
 - **Experimental independence**: Non-overlapping timestamps or repeated visits within one export do not establish experimental independence; CSI Lab reports overlap warnings and coverage diagnostics without certifying independence.
-- **No live Home Assistant integration**: Exports are imported manually offline via CSV; CSI Lab never polls or connects to Home Assistant.
+- **No live Home Assistant data collection**: Offline CSV imports remain the only data ingestion path; Phase 0.3A adds explicit WebSocket handshake testing only, with no sensor discovery, event subscriptions, or live measurement recording.
 - **No automated location inference**: Manual location labels are treated as experimental annotations; no classification, prediction, occupancy inference, or respiratory estimation is implemented.
 - **No real user data**: No personal recordings or device identifiers are included with the source.
 
@@ -52,6 +113,9 @@ Install `pytest` and `httpx` for development tests, then run `python -m pytest -
 
 - **v0.1 (`v0.1.0`)**: CSV import, experiment library, data quality and label coverage, deletion.
 - **v0.2 (`v0.2.0`)**: Interactive signal timeline, descriptive signal analysis, tabbed experiment workspace, cross-experiment comparison, and variable sensor count support (1–16 sensors).
-- **v0.3 (next planned milestone)**: Authenticated local access, explicitly initiated and stopped recording sessions, participant consent controls, and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
+- **v0.3 (in progress on `feature/v0.3-home-assistant`)**:
+  - **Phase 0.3A**: Secure operator-managed Home Assistant WebSocket authentication foundation (`/connections`, `home_assistant.py`) without state retrieval or recording.
+  - **Phase 0.3B (planned)**: Read-only Home Assistant entity discovery and explicit selection of `sensor.*_movement_score` and `input_select.*csi_training_location` entities.
+  - **Subsequent v0.3 work**: Authenticated local access, explicitly initiated and stopped recording sessions, participant consent controls, and offline feasibility evaluation using genuinely independent recordings. Any predictive functionality needs separate validation and privacy review; no always-on tracking or identification is planned.
 
 MIT license. See LICENSE.

@@ -1,0 +1,37 @@
+# Optional Docker Compose override for Phase 0.3A Home Assistant connectivity.
+# Keeps the default compose.yaml offline-only and loopback-bound.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.home-assistant.example.yaml up -d
+#
+# Host preparation:
+# 1. Store ONLY the Home Assistant long-lived access token in ./secrets/ha_token
+#    (no quotes or extra text) and restrict ownership/permissions to container UID/GID 10001:
+#      mkdir -p ./secrets
+#      printf '%s\n' '<your-token>' > ./secrets/ha_token
+#      chown 10001:10001 ./secrets/ha_token && chmod 0400 ./secrets/ha_token
+# 2. Preferred transport: set CSI_HA_URL to an HTTPS URL reachable from inside the container.
+#    If Home Assistant uses a private/self-signed Certificate Authority, mount the CA bundle
+#    read-only and uncomment CSI_HA_CA_FILE and the volumes block below.
+#    Certificate and hostname verification are never disabled.
+# 3. Private LAN HTTP option (only when HTTPS is unavailable on a trusted LAN):
+#    Set CSI_HA_URL to a literal RFC 1918 IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+#    or IPv6 ULA (fc00::/7) address and uncomment CSI_HA_ALLOW_INSECURE_LAN: "1".
+#    Warning: plaintext LAN traffic can be intercepted by others on the local network.
+#    Do NOT use 127.0.0.1 or localhost to refer to the Docker host from inside the container.
+
+services:
+  csi-lab:
+    environment:
+      CSI_HA_URL: "https://homeassistant.local:8123"
+      CSI_HA_TOKEN_FILE: "/run/secrets/ha_token"
+      # CSI_HA_CA_FILE: "/etc/ssl/certs/ha-ca.crt"
+      # CSI_HA_ALLOW_INSECURE_LAN: "1"
+    secrets:
+      - ha_token
+    # volumes:
+    #   - ./secrets/ha-ca.crt:/etc/ssl/certs/ha-ca.crt:ro
+
+secrets:
+  ha_token:
+    file: ./secrets/ha_token

@@ -7,6 +7,7 @@ import math
 import os
 import secrets
 import sqlite3
+import threading
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
@@ -32,6 +33,14 @@ from analysis import (
     analyze_experiment,
     compare_experiments,
 )
+from home_assistant import (
+    ENV_HA_ALLOW_INSECURE_LAN,
+    ENV_HA_CA_FILE,
+    ENV_HA_TOKEN_FILE,
+    ENV_HA_URL,
+    inspect_ha_config,
+    test_ha_connection,
+)
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 100_000
@@ -45,7 +54,7 @@ CSS = '''
 .tl-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:12px 0}.tl-btn-group{display:flex;flex-wrap:wrap;gap:6px}.tl-btn{margin-top:0;padding:7px 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tl-btn:hover:not(:disabled){border-color:var(--accent)}.tl-range{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.tl-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0;max-height:220px;overflow-y:auto;padding-right:2px}.tl-toggle{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-size:13px;opacity:.62}.tl-toggle.active{opacity:1;border-color:var(--accent)}.tl-toggle input{margin:0;accent-color:var(--accent)}.tl-swatch{width:18px;height:10px;border-radius:3px;flex:0 0 auto;display:inline-block}.tl-toggle-text{display:flex;flex-direction:column;line-height:1.2}.tl-toggle-text strong{font-size:12px}.tl-toggle-text code{font-size:11px;color:var(--muted)}.tl-keys{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto;font-size:12px;color:var(--muted)}.tl-key{display:inline-flex;align-items:center;gap:5px}.tl-key-box{width:14px;height:10px;border-radius:2px;display:inline-block}.tl-key-active{background:rgba(8,127,131,.18);border:1px solid rgba(8,127,131,.65)}.tl-key-open{background:rgba(217,119,6,.18);border:1px dashed rgba(217,119,6,.75)}.tl-key-inactive{background:rgba(100,113,132,.12);border:1px solid var(--line)}.timeline-status{font-size:13px;margin:10px 0}.timeline-status.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}.tl-wrap{position:relative;width:100%;margin-top:10px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}#timeline-canvas{display:block;width:100%;cursor:crosshair;touch-action:none}#timeline-canvas.dragging{cursor:grabbing}.tl-tooltip{position:absolute;z-index:5;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:380px;max-height:290px;overflow-y:auto;font-variant-numeric:tabular-nums}.tl-tip-head{font-weight:700;margin-bottom:2px}.tl-tip-label{color:var(--muted);margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}.tl-tip-row{display:flex;align-items:center;gap:6px}.tl-tip-dot{width:12px;height:8px;border-radius:2px;flex:0 0 auto;display:inline-block}
 .an-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin:10px 0 14px}.an-toolbar label{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px}.an-scale{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.an-scale-bar{width:110px;height:10px;border-radius:4px;border:1px solid var(--line)}.hm-cell{text-align:right;font-variant-numeric:tabular-nums;border-radius:4px}.hm-missing{color:var(--muted);font-style:italic;background:repeating-linear-gradient(-45deg,transparent,transparent 5px,rgba(128,128,128,.08) 5px,rgba(128,128,128,.08) 10px)}.hm-val{display:block;font-weight:700}.hm-sub{display:block;font-size:11px;opacity:.85}.sensor-hdr{display:inline-flex;align-items:center;gap:6px}.sensor-dot{width:14px;height:9px;border-radius:2px;display:inline-block;flex:0 0 auto}
 .corr-cell{text-align:center;font-variant-numeric:tabular-nums;min-width:120px}.corr-unavail{color:var(--muted);font-size:12px}
-.diag-list{display:grid;gap:10px;margin:12px 0}.diag-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}.diag-item.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.diag-item.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;border:1px solid var(--line);background:var(--panel);color:var(--ink);margin-right:6px}.badge.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.badge.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}
+.diag-list{display:grid;gap:10px;margin:12px 0}.diag-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}.diag-item.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.diag-item.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.diag-item.ok{background:var(--soft);border-color:var(--accent)}.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;border:1px solid var(--line);background:var(--panel);color:var(--ink);margin-right:6px}.badge.warn{background:var(--warn-bg);color:var(--warn-ink);border-color:var(--warn-line)}.badge.err{background:var(--err-bg);color:var(--err-ink);border-color:var(--err-line)}.badge.ok{background:var(--soft);color:var(--accent);border-color:var(--accent)}
 .alias-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:8px}.alias-field label{margin:0 0 4px;font-size:13px}.alias-field input[type=text]{max-width:none}
 .visit-group{border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0;background:var(--bg)}.visit-group-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.visit-details{margin-top:8px}.visit-details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--accent)}
 .hdr-left{display:flex;flex-wrap:wrap;align-items:center;gap:18px}.top-nav{display:flex;flex-wrap:wrap;gap:6px}.top-nav a{font-size:14px;font-weight:600;padding:6px 11px;border-radius:8px;color:var(--ink);text-decoration:none;border:1px solid transparent}.top-nav a:hover{border-color:var(--line)}.top-nav a[aria-current="page"]{background:var(--soft);color:var(--accent);border-color:var(--accent)}
@@ -63,6 +72,7 @@ def page(title, body, status=200, scripts='', active_nav=''):
     nav_links = [
         ('experiments', '/', 'Experiments'),
         ('compare', '/compare', 'Compare'),
+        ('connections', '/connections', 'Connections'),
         ('about', '/about', 'About'),
     ]
     nav_html = ''.join(
@@ -170,6 +180,14 @@ def db():
 app = FastAPI(title='CSI Lab', version=APP_VERSION, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=Path(__file__).resolve().parent / 'static'), name='static')
 CSRF = secrets.token_urlsafe(32)
+_HA_TEST_GUARD = threading.Lock()
+_LAST_HA_TEST_RESULT = None
+
+
+def reset_ha_test_state():
+    """Clear process-local connection test status (used by automated tests)."""
+    global _LAST_HA_TEST_RESULT
+    _LAST_HA_TEST_RESULT = None
 
 
 @app.middleware('http')
@@ -212,6 +230,157 @@ def home():
         f'''<h1>Wireless sensing experiments</h1><p class="muted">Review manually labeled Home Assistant recordings, check data quality, and compare independent experiments offline.</p><div class="metrics"><div class="metric"><span class="muted">Experiments</span><strong>{len(rows)}</strong></div><div class="metric"><span class="muted">Measurements</span><strong>{sum(r['n'] for r in rows):,}</strong></div><div class="metric"><span class="muted">Label records</span><strong>{sum(r['l'] for r in rows):,}</strong></div></div><section class="panel"><h2>Import an experiment</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="{CSRF}"><label for="name">Experiment name</label><input id="name" name="name" type="text" maxlength="100" required placeholder="Experiment 001"><label for="file">Home Assistant history CSV</label><input id="file" name="file" type="file" accept=".csv,text/csv" required><label class="check"><input type="checkbox" name="consent" value="yes" required> This recording contains only my own or explicitly consented experimental data.</label><button type="submit">Import experiment</button></form><p class="muted"><small>Select {MIN_SENSORS}–{MAX_SENSORS} Movement Score sensors and 1 CSI Training Location helper. Use a separate export for each independent recording. Up to 5 MiB and 100,000 rows. No cloud processing.</small></p></section><section class="panel"><div class="section-hdr"><h2>Experiment library</h2>{compare_cta}</div><div class="scroll"><table><thead><tr><th>Experiment</th><th>Imported</th><th class="num">Sensors</th><th class="num">Measurements</th><th class="num">Labels</th></tr></thead><tbody>{listing}</tbody></table></div></section>''',
         active_nav='experiments',
     )
+
+
+@app.get('/connections', response_class=HTMLResponse)
+def connections_page():
+    cfg = inspect_ha_config()
+    last = _LAST_HA_TEST_RESULT
+    if last is not None and last.get('config_fingerprint') != cfg['config_fingerprint']:
+        last = None
+
+    if cfg['configured']:
+        cfg_badge = '<span class="badge ok">Configured</span>'
+    elif cfg['config_state'] == 'not_configured':
+        cfg_badge = '<span class="badge">Not configured</span>'
+    else:
+        cfg_badge = f'<span class="badge warn">{esc(cfg["config_status_label"])}</span>'
+
+    if cfg['secure_transport']:
+        transport_badge = f'<span class="badge ok">TLS verification required</span> {esc(cfg["transport_security"])}'
+    elif cfg['transport_mode'] == 'plaintext_lan':
+        transport_badge = f'<span class="badge warn">Unencrypted private LAN</span> {esc(cfg["transport_security"])}'
+    elif cfg['transport_mode'] == 'plaintext_loopback':
+        transport_badge = f'<span class="badge warn">Dev loopback only</span> {esc(cfg["transport_security"])}'
+    elif cfg['transport_mode'] == 'blocked':
+        transport_badge = f'<span class="badge err">Blocked</span> {esc(cfg["transport_security"])}'
+    else:
+        transport_badge = esc(cfg['transport_security'])
+
+    token_display = f'Yes — {esc(cfg["token_file_status"])}' if cfg['token_file_configured'] else 'No — Not configured'
+    if cfg['transport_mode'] in {'plaintext_lan', 'plaintext_loopback'}:
+        ca_display = (
+            'Yes (unused for plaintext transport)' if cfg['ca_file_configured'] else 'Not applicable (plaintext transport)'
+        )
+    else:
+        ca_display = f'Yes — {esc(cfg["ca_file_status"])}' if cfg['ca_file_configured'] else 'No — System trust store'
+
+    plaintext_warning_html = ''
+    if cfg['plaintext_warning']:
+        plaintext_warning_html = (
+            f'<div class="diag-item warn"><span class="badge warn">Plaintext warning</span>'
+            f'{esc(cfg["plaintext_warning"])}</div>'
+        )
+
+    if last is not None:
+        if last['ok']:
+            result_badge = f'<span class="badge ok">{esc(last["status_label"])}</span>'
+            diag_box = (
+                f'<div class="diag-item ok"><span class="badge ok">Verified</span>'
+                f'{esc(last["message"])} No persistent WebSocket connection remains open.</div>'
+            )
+        else:
+            result_badge = f'<span class="badge err">{esc(last["status_label"])}</span>'
+            diag_box = (
+                f'<div class="diag-item err"><span class="badge err">{esc(last["status_label"])}</span>'
+                f'{esc(last["message"])}</div>'
+            )
+        if last['tls_verified']:
+            tls_status_display = f'<span class="badge ok">Verified</span> {esc(last["tls_verification_status"])}'
+        elif last['status'] == 'tls_error':
+            tls_status_display = f'<span class="badge err">Failed</span> {esc(last["tls_verification_status"])}'
+        elif not cfg['secure_transport']:
+            tls_status_display = f'<span class="badge warn">None</span> {esc(last["tls_verification_status"])}'
+        else:
+            tls_status_display = esc(last['tls_verification_status'])
+        ha_version_display = esc(last['ha_version']) if last.get('ha_version') else '—'
+        tested_at_display = esc(last['tested_at'])
+    else:
+        result_badge = '<span class="badge">Not tested yet</span>'
+        if cfg['secure_transport']:
+            tls_status_display = 'Pending — TLS certificate and hostname verification runs on Test connection'
+        elif cfg['transport_mode'] in {'plaintext_lan', 'plaintext_loopback'}:
+            tls_status_display = '<span class="badge warn">None</span> Unencrypted plaintext transport configured'
+        else:
+            tls_status_display = '—'
+        ha_version_display = '—'
+        tested_at_display = '—'
+        if cfg['error_message']:
+            sev = 'warn' if cfg['config_state'] == 'not_configured' else 'err'
+            badge_cls = 'warn' if cfg['config_state'] == 'not_configured' else 'err'
+            diag_box = (
+                f'<div class="diag-item {sev}"><span class="badge {badge_cls}">{esc(cfg["config_status_label"])}</span>'
+                f'{esc(cfg["error_message"])}</div>'
+            )
+        else:
+            diag_box = (
+                '<div class="diag-item"><span class="badge">Ready</span>'
+                'Configuration checks passed. Click <strong>Test connection</strong> to perform an explicit '
+                'WebSocket authentication handshake. CSI Lab never connects automatically on startup or page load.</div>'
+            )
+
+    body = f'''<h1>Connections</h1>
+<p class="muted">Operator-managed Home Assistant WebSocket connectivity and authentication verification. Offline CSV imports and experiment reviews continue to work without configuring Home Assistant.</p>
+<section class="panel">
+  <div class="section-hdr"><h2>{esc(cfg["integration"])}</h2>{cfg_badge}</div>
+  <div class="scroll">
+    <table>
+      <tbody>
+        <tr><th>Integration</th><td>{esc(cfg["integration"])}</td></tr>
+        <tr><th>Configuration status</th><td>{esc(cfg["config_status_label"])}</td></tr>
+        <tr><th>Server address</th><td><code>{esc(cfg["sanitized_url"])}</code></td></tr>
+        <tr><th>Token file configured</th><td>{token_display}</td></tr>
+        <tr><th>Custom CA bundle</th><td>{ca_display}</td></tr>
+        <tr><th>Transport security policy</th><td>{transport_badge}</td></tr>
+        <tr><th>TLS verification status</th><td>{tls_status_display}</td></tr>
+        <tr><th>Most recent connection test</th><td>{result_badge}</td></tr>
+        <tr><th>Home Assistant version</th><td>{ha_version_display}</td></tr>
+        <tr><th>Last test timestamp</th><td>{tested_at_display}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="diag-list">{plaintext_warning_html}{diag_box}</div>
+  <form id="ha-test-form" action="/connections/test" method="post">
+    <input type="hidden" name="token" value="{CSRF}">
+    <button type="submit" id="ha-test-btn">Test connection</button>
+  </form>
+  <p class="muted"><small>Each test opens a single bounded WebSocket connection to <code>/api/websocket</code>, completes the <code>auth_required</code> / <code>auth</code> handshake, and closes immediately. No events are subscribed, no entity states are retrieved, and no experimental data is recorded.</small></p>
+</section>
+<section class="panel">
+  <h2>Operator configuration &amp; security boundary</h2>
+  <ul>
+    <li><strong>Environment &amp; secret files:</strong> Configure <code>{ENV_HA_URL}</code> (<code>https://</code> preferred with verified TLS), <code>{ENV_HA_TOKEN_FILE}</code> (read-only secret file owned by the non-root service user), and optionally <code>{ENV_HA_CA_FILE}</code> for a private Certificate Authority. Plaintext HTTP/WS on a private LAN requires explicit opt-in via <code>{ENV_HA_ALLOW_INSECURE_LAN}=1</code> and is restricted to literal RFC 1918 IPv4 or IPv6 unique-local (<code>fc00::/7</code>) addresses.</li>
+    <li><strong>Credential protection:</strong> Long-lived access tokens are read only server-side, never stored in SQLite, HTML, cookies, URLs, or logs, and grant broad Home Assistant API access—use a dedicated non-administrator account when supported and rotate/revoke tokens in Home Assistant if exposed.</li>
+    <li><strong>Separate from CSI Lab user access:</strong> Authenticating to Home Assistant verifies CSI Lab's connection to Home Assistant; it does not add user login to CSI Lab. Keep CSI Lab bound to loopback (<code>127.0.0.1</code>).</li>
+  </ul>
+</section>'''
+    return page(
+        'Connections',
+        body,
+        scripts='<script src="/static/connections.js" defer></script>',
+        active_nav='connections',
+    )
+
+
+@app.post('/connections/test')
+async def connections_test(token: str = Form(...)):
+    csrf(token)
+    if not _HA_TEST_GUARD.acquire(blocking=False):
+        return page(
+            'Connection test in progress',
+            '<h1>Connection test already in progress</h1>'
+            '<p>A Home Assistant connection test is currently running. Wait for it to complete and reload Connections.</p>'
+            '<p><a href="/connections">← Return to Connections</a></p>',
+            status=429,
+            active_nav='connections',
+        )
+    try:
+        result = await test_ha_connection()
+        global _LAST_HA_TEST_RESULT
+        _LAST_HA_TEST_RESULT = result
+    finally:
+        _HA_TEST_GUARD.release()
+    return RedirectResponse('/connections', status_code=303)
 
 
 @app.get('/about', response_class=HTMLResponse)
